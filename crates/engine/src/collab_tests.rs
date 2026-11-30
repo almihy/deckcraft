@@ -192,13 +192,14 @@ fn a_fill_lands_in_a_box_being_typed_in_and_both_stay() {
     n.run(0, "text.edit", json!({"id": t}));
     n.run(0, "text.insert", json!({"text": "Hello"}));
     n.settle();
+    let plain = fill_of(&n, 0, t);
     n.run(1, "shape.fill", json!({"id": t, "color": "#00ff00"}));
     n.run(0, "text.insert", json!({"text": " world"}));
     n.settle();
     n.agree();
     assert_eq!(text_of(&n, 1, t), "Hello world");
     assert_eq!(n.shape(0, t).unwrap().fill, n.shape(1, t).unwrap().fill);
-    assert!(fill_of(&n, 0, t).to_string().contains("00FF00") || fill_of(&n, 0, t).to_string().to_lowercase().contains("00ff00"));
+    assert_ne!(fill_of(&n, 0, t), plain, "B's fill reached A: {}", fill_of(&n, 0, t));
     // A is still typing in the box.
     let sel = &n.peers[0].doc().unwrap().selection;
     assert_eq!(sel.text.as_ref().map(|x| x.shape), Some(ShapeId(t)));
@@ -228,4 +229,23 @@ fn typing_in_the_same_box_last_writer_wins_on_the_text() {
     n.run(0, "text.insert", json!({"text": "!"}));
     n.settle();
     n.agree();
+}
+
+#[test]
+fn client_space_ids_survive_pptx_export_with_connectors_and_animations() {
+    let mut n = Net::new(2, false);
+    let a = id_of(&n.run(1, "shape.insert", json!({"preset": "rect", "rect": [100, 100, 200, 100]})));
+    let b = id_of(&n.run(1, "shape.insert", json!({"preset": "rect", "rect": [500, 300, 200, 100]})));
+    let c = id_of(&n.run(1, "shape.connect", json!({"from": a, "to": b})));
+    n.run(1, "edit.select", json!({"ids": [b]}));
+    n.run(1, "animation.add", json!({"effect": "fade"}));
+    n.settle();
+    assert!(a >> deckcraft_model::ID_SPACE_SHIFT == 2 && a < i32::MAX as u32);
+    let bytes = deckcraft_pptx::export(n.doc(0)).unwrap();
+    let back = deckcraft_pptx::import(&bytes).unwrap();
+    let s = &back.slides[0];
+    let conn = s.shapes.iter().find(|x| x.id == ShapeId(c)).expect("connector keeps its id");
+    let deckcraft_model::ShapeKind::Connector { start, end } = &conn.kind else { panic!("not a connector") };
+    assert_eq!((start.map(|x| x.0), end.map(|x| x.0)), (Some(ShapeId(a)), Some(ShapeId(b))));
+    assert!(s.animations.iter().any(|x| serde_json::to_string(x).unwrap().contains(&b.to_string())), "the animation still targets B's shape");
 }

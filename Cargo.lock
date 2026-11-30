@@ -2458,6 +2458,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "deckcraft-collab"
+version = "0.20.0"
+dependencies = [
+ "deckcraft-model",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "deckcraft-color"
 version = "0.20.0"
 dependencies = [
@@ -2471,6 +2480,7 @@ dependencies = [
  "chrono",
  "craft-mime",
  "deckcraft-anim",
+ "deckcraft-collab",
  "deckcraft-color",
  "deckcraft-fonts",
  "deckcraft-format",

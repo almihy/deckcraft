@@ -110,7 +110,11 @@ pub fn start() {
                     {
                         crate::host::Bridge::set_author(&mut app, &author);
                     }
-                    Ok(Box::new(WebShell { app, bridge: app_bridge, drops }))
+                    // `?collab=ws://…`: edit this deck live with everyone joined to that relay.
+                    let collab = query_param("collab").and_then(|url| {
+                        crate::collab::Link::connect(&url, &mut app.session, query_param("undo").as_deref() == Some("snapshot"), cc.egui_ctx.clone())
+                    });
+                    Ok(Box::new(WebShell { app, bridge: app_bridge, drops, collab }))
                 }),
             )
             .await;
@@ -164,6 +168,8 @@ struct WebShell {
     bridge: Option<crate::host::Bridge>,
     /// Feeds the files dropped on the canvas into the app's intake once the browser has read them.
     drops: IntakeSender,
+    /// The live session (`?collab=`).
+    collab: Option<crate::collab::Link>,
 }
 
 impl eframe::App for WebShell {
@@ -174,6 +180,9 @@ impl eframe::App for WebShell {
             bridge.open_files(&mut self.app);
         }
         self.app.logic(ctx);
+        if let Some(link) = &mut self.collab {
+            link.pump(&mut self.app.session);
+        }
         if let Some(bridge) = &self.bridge {
             bridge.report_dirty(&self.app);
         }

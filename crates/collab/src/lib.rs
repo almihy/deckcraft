@@ -1,6 +1,6 @@
 //! Live editing of one presentation by several people: the change sets that travel between
 //! them, how they are made and applied, and a client's state (feasibility proof, after FigCraft's
-//! `figcraft-collab`; see `docs/collab-proof.md`).
+//! `figcraft-collab` and its `docs/collab-protocol.md`).
 //!
 //! The document syncs as state, not commands: a command runs once, on the client that issued
 //! it, and the difference it made ([`diff`]) is what is sent: "property P of shape S on slide L
