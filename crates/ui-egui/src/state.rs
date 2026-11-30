@@ -46,6 +46,17 @@ pub enum ViewMode {
     Reading,
 }
 
+/// What the main window shows around the slide (`view.workspace`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Workspace {
+    /// The title bar, ribbon, panes and status bar around the slide.
+    #[default]
+    Full,
+    /// The slide canvas alone, for a page that draws its own tools around it.
+    Canvas,
+}
+
 /// Persisted UI state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -86,6 +97,10 @@ pub struct UiState {
     pub comment_focus: Option<(usize, usize)>,
     /// Quick Access Toolbar buttons, left to right.
     pub qat: Vec<qat::QatItem>,
+    /// The host's choice of workspace. Reported but never read back from saved settings: a window
+    /// opened without its host's choice shows the full workspace.
+    #[serde(skip_deserializing)]
+    pub workspace: Workspace,
 }
 
 impl Default for UiState {
@@ -117,6 +132,7 @@ impl Default for UiState {
             grayscale: false,
             comment_focus: None,
             qat: qat::defaults(),
+            workspace: Workspace::Full,
         }
     }
 }

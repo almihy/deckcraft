@@ -420,10 +420,12 @@ impl SlideApp {
         };
         let page_scope = if show_page { show::SHOW_SCOPE } else { craft::menu::ribbon::BackstageCommands::SCOPE };
         let editor = !show_page && self.backstage.is_none() && self.session.active().is_some();
+        // The canvas workspace: the host page draws the tools, the slide canvas is all that shows.
+        let full = self.ui.workspace == crate::Workspace::Full;
         AppShell::new(WindowKey::main())
-            .title_bar(|_| None, |ui, cx, app| ribbon::title_bar(app, ui, cx))
-            .top(Slot::new("ribbon").label("Ribbon").visible(editor).size(SlotSize::Content), |_| None, |ui, _, app| ribbon::show(app, ui))
-            .status(editor, |_| None, |ui, _, app| status::status_bar(app, ui))
+            .title_bar_if(full, |_| None, |ui, cx, app| ribbon::title_bar(app, ui, cx))
+            .top(Slot::new("ribbon").label("Ribbon").visible(editor && full).size(SlotSize::Content), |_| None, |ui, _, app| ribbon::show(app, ui))
+            .status(editor && full, |_| None, |ui, _, app| status::status_bar(app, ui))
             .page(
                 show_page || self.backstage.is_some(),
                 page_scope,
@@ -441,6 +443,7 @@ impl SlideApp {
             .body(|ui, _, app| {
                 if app.session.active().is_some() {
                     match app.ui.view {
+                        _ if app.ui.workspace == crate::Workspace::Canvas => crate::canvas::show(app, ui),
                         ViewMode::Sorter => sorter::show(app, ui),
                         ViewMode::NotesPage => sorter::notes_page(app, ui),
                         _ => crate::panels::show_editor(app, ui),

@@ -67,7 +67,7 @@ pub use platform::Platform;
 pub use ribbon::qat;
 pub use services::Services;
 use state::FilePlace;
-pub use state::{Brightness, RECENT_MAX, UiState, ViewMode, ZOOM_RANGE};
+pub use state::{Brightness, RECENT_MAX, UiState, ViewMode, Workspace, ZOOM_RANGE};
 
 /// The presentation and stable place captured when a file request started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

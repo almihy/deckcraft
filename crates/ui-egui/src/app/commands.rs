@@ -205,6 +205,14 @@ impl SlideApp {
                 self.ui.brightness = if on { crate::Brightness::Dark } else { crate::Brightness::Light };
             }
             "view.grayscale" => self.ui.grayscale = self.flag(p, self.ui.grayscale),
+            "view.workspace" => {
+                self.ui.workspace = match p.get("workspace").and_then(Value::as_str) {
+                    Some("full") => crate::Workspace::Full,
+                    Some("canvas") => crate::Workspace::Canvas,
+                    _ => return Err("`workspace` must be full or canvas".into()),
+                };
+                return Ok(json!({"workspace": self.ui.workspace}));
+            }
             "view.newWindow" => return doc_window::command(self, p),
             "show.start" => {
                 if let Some(name) = p.get("custom").and_then(Value::as_str).filter(|s| !s.is_empty()) {

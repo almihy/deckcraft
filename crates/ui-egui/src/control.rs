@@ -161,6 +161,11 @@ pub fn handle(app: &mut SlideApp, ctx: &egui::Context, req: &ControlRequest) -> 
             if let Err(error) = set_state_hooks(app, p).and_then(|()| set_pane_and_mode_state(app, p)) {
                 return err(error);
             }
+            if let Some(workspace) = p.get("workspace")
+                && let Err(error) = app.run("view.workspace", json!({"workspace": workspace}))
+            {
+                return err(error);
+            }
             if let Some(t) = s("tab") {
                 app.ui.tab = t.to_string();
                 app.ui.ribbon_collapsed = false;
@@ -936,6 +941,39 @@ mod tests {
         sender.send(request).map_err(|_| "control channel closed")?;
         harness.run_steps(2);
         Ok(reply.try_recv()?)
+    }
+
+    /// The canvas workspace gives the slide canvas the whole window, the full workspace takes its chrome back, and a
+    /// saved canvas choice never comes back on its own.
+    #[test]
+    fn the_canvas_workspace_gives_the_canvas_the_window() -> Result<(), Box<dyn Error>> {
+        let (sender, receiver) = mpsc::channel();
+        let mut session = deckcraft_engine::Session::with_new();
+        deckcraft_engine::sample::open_sample(&mut session)?;
+        let mut harness = harness_with(
+            session,
+            crate::Services::default(),
+            egui_kittest::Harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_step_dt(1.0 / 60.0),
+            |platform| platform.control = Some(ControlChannel::new(receiver)),
+        );
+        harness.run_steps(10);
+        let area = |harness: &egui_kittest::Harness<'static, SlideApp>| harness.state().canvas_rect().map(|r| r.area()).unwrap_or_default();
+        let full = area(&harness);
+        let set = call(&mut harness, &sender, "ui.set", json!({"workspace": "canvas"}))?;
+        assert_eq!(set["result"]["workspace"], "canvas", "{set}");
+        harness.run_steps(10);
+        let window = harness.ctx.content_rect();
+        let canvas = harness.state().canvas_rect().ok_or("canvas laid out")?;
+        assert!(canvas.area() > full, "the canvas grows when the chrome goes");
+        assert!(canvas.expand(1.0).contains_rect(window), "the canvas fills the window: {canvas:?} in {window:?}");
+        assert!(harness.query_by_label("Slides").is_none(), "no thumbnails pane");
+        assert!(call(&mut harness, &sender, "ui.set", json!({"workspace": "ribbon"}))?["ok"] == false, "an unknown workspace is refused");
+        call(&mut harness, &sender, "engine.execute", json!({"command": "view.workspace", "params": {"workspace": "full"}}))?;
+        harness.run_steps(10);
+        assert!(area(&harness) < canvas.area(), "the full workspace puts the chrome back");
+        let saved: crate::UiState = serde_json::from_value(json!({"workspace": "canvas"}))?;
+        assert_eq!(saved.workspace, crate::Workspace::Full, "a saved workspace is not restored");
+        Ok(())
     }
 
     #[test]
