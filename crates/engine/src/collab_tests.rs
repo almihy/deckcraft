@@ -252,3 +252,91 @@ fn client_space_ids_survive_pptx_export_with_connectors_and_animations() {
     assert_eq!((start.map(|x| x.0), end.map(|x| x.0)), (Some(ShapeId(a)), Some(ShapeId(b))));
     assert!(s.animations.iter().any(|x| serde_json::to_string(x).unwrap().contains(&b.to_string())), "the animation still targets B's shape");
 }
+
+#[test]
+fn slides_and_deck_settings_sync() {
+    let mut n = Net::new(2, false);
+    n.run(0, "slide.new", json!({"layout": "titleAndContent", "title": "From A"}));
+    n.run(1, "section.rename", json!({"index": 0, "name": "Opening"}));
+    n.settle();
+    n.agree();
+    assert_eq!(n.doc(0).sections, n.doc(1).sections);
+    assert_eq!(n.doc(1).sections[0].name, "Opening");
+    let count = n.doc(0).slides.len();
+    n.run(1, "slide.move", json!({"from": 0, "to": 3}));
+    n.run(0, "slide.delete", json!({"index": 5}));
+    n.settle();
+    n.agree();
+    assert_eq!(n.doc(0).slides.len(), count - 1);
+    assert_eq!(n.doc(0).sections, n.doc(1).sections);
+}
+
+#[test]
+fn undo_of_an_insert_removes_it_for_everyone_and_redo_brings_back_the_others_fill() {
+    let mut n = Net::new(2, false);
+    let x = id_of(&n.run(0, "shape.insert", json!({"preset": "rect", "rect": [100, 100, 200, 100]})));
+    n.settle();
+    n.run(1, "shape.fill", json!({"id": x, "color": "#00ff00"}));
+    n.settle();
+    let green = fill_of(&n, 1, x);
+    n.run(0, "edit.undo", json!({}));
+    n.settle();
+    n.agree();
+    assert!(n.shape(1, x).is_none(), "A's undo deletes A's shape, B's fill notwithstanding");
+    n.run(0, "edit.redo", json!({}));
+    n.settle();
+    n.agree();
+    assert_eq!(fill_of(&n, 1, x), green, "redo brings it back as it was deleted, B's fill included");
+}
+
+#[test]
+fn undo_of_a_delete_brings_the_shape_back() {
+    let mut n = Net::new(2, false);
+    let x = id_of(&n.run(0, "shape.insert", json!({"preset": "rect", "rect": [100, 100, 200, 100]})));
+    n.settle();
+    n.run(1, "edit.delete", json!({"ids": [x]}));
+    n.settle();
+    assert!(n.shape(0, x).is_none());
+    n.run(1, "edit.undo", json!({}));
+    n.settle();
+    n.agree();
+    assert!(n.shape(0, x).is_some());
+}
+
+#[test]
+fn a_late_joiner_catches_up_from_the_log() {
+    let mut n = Net::new(2, false);
+    let x = id_of(&n.run(0, "shape.insert", json!({"preset": "rect", "rect": [100, 100, 200, 100]})));
+    n.run(1, "slide.new", json!({"layout": "titleAndContent", "title": "From B"}));
+    n.settle();
+    n.run(0, "shape.fill", json!({"id": x, "color": "#ff0000"}));
+    n.settle();
+    let mut c = Session::new();
+    crate::sample::open_sample(&mut c).unwrap();
+    c.collab_begin(false).unwrap();
+    c.collab_receive(&serde_json::to_string(&ServerMsg::Welcome { client: 3, log: n.log.clone() }).unwrap());
+    assert!(c.collab_sync().is_empty());
+    n.peers.push(c);
+    n.agree();
+    let y = id_of(&n.run(2, "shape.insert", json!({"preset": "rect", "rect": [300, 300, 100, 100]})));
+    assert_eq!(y >> deckcraft_model::ID_SPACE_SHIFT, 3);
+    n.settle();
+    n.agree();
+}
+
+/// Ids in a real file: how high they go (client spaces start at 1 << 20).
+#[test]
+#[ignore = "reads a file outside the repository"]
+fn ids_in_a_real_pptx() {
+    let bytes = std::fs::read("G:/Software Development/deckcraft/trial-web/01_standard_business.pptx").unwrap();
+    let p = deckcraft_pptx::import(&bytes).unwrap();
+    let (mut max, mut high, mut all) = (0u32, 0, 0);
+    p.each_id(&mut |id| {
+        all += 1;
+        max = max.max(id);
+        if id >= 1 << deckcraft_model::ID_SPACE_SHIFT {
+            high += 1;
+        }
+    });
+    println!("ids: {all}, highest {max}, at or above 2^20: {high}, next_id {}", p.next_id);
+}

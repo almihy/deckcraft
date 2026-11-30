@@ -113,7 +113,7 @@ impl Session {
                 }
                 live.client = Some(c);
                 // The history from before the session holds documents the others never had.
-                st.history = Default::default();
+                st.history = crate::History { limit: st.history.limit, byte_limit: st.history.byte_limit, ..Default::default() };
                 view
             }
             ServerMsg::Accepted(a) => {
