@@ -49,6 +49,15 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!(query "file.render", "Render Slide", [], None, "{slide?: index, scale?, edit?: bool, transparentBackground?: bool} → {png: base64, width, height}", has_doc, render),
         cmd!(
+            query "layout.render",
+            "Render Layout",
+            [],
+            None,
+            "{id?: layout id, master?: index (the master itself when no `id`; 0), scale?, edit?: bool (true: placeholders with their prompts, as Slide Master view draws them), transparentBackground?: bool} → {png: base64, width, height, master, layout}",
+            has_doc,
+            render_layout
+        ),
+        cmd!(
             query "slide.colorAt",
             "Color At",
             [],
@@ -577,6 +586,41 @@ fn render(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"png": base64_encode(&png), "width": w, "height": h}))
 }
 
+/// A layout or a master drawn as Slide Master view draws it: its placeholders and background, at the slide's size.
+fn render_layout(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "layout.render";
+    let st = s.doc()?;
+    let doc = &st.doc;
+    let (master, layout) = match p.get("id").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let id = v.as_u64().and_then(|v| u32::try_from(v).ok()).ok_or_else(|| bad(CMD, format!("`id` is not a layout id: {v}")))?;
+            doc.masters
+                .iter()
+                .enumerate()
+                .find_map(|(m, master)| master.layouts.iter().position(|l| l.id.0 == id).map(|l| (m, Some(l))))
+                .ok_or_else(|| bad(CMD, format!("no layout {id}")))?
+        }
+        None => {
+            let m = opt_usize_param(p, "master", CMD)?.unwrap_or(0);
+            if m >= doc.masters.len() {
+                return Err(bad(CMD, format!("no master {m}")));
+            }
+            (m, None)
+        }
+    };
+    let scale = image_scale(doc, f64_or(p, "scale", 1.0));
+    let opts = deckcraft_render::RenderOpts {
+        scale,
+        edit: bool_or(p, "edit", true),
+        transparent_background: bool_or(p, "transparentBackground", false),
+        ..Default::default()
+    };
+    let img = deckcraft_render::render_layout(doc, master, layout, &opts);
+    let png = img.to_png_at(deckcraft_render::dpi_for_scale(scale));
+    let layout_id = layout.and_then(|l| doc.masters.get(master).and_then(|m| m.layouts.get(l))).map(|l| l.id);
+    Ok(json!({"png": base64_encode(&png), "width": img.width, "height": img.height, "master": master, "layout": layout_id}))
+}
+
 /// The colour the slide is drawn with at one point: what the Eyedropper takes.
 fn color_at(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
@@ -875,4 +919,32 @@ pub fn mark_saved_snapshot(s: &mut Session, uid: u64, snapshot: std::sync::Arc<d
         crate::recovery::discard(dir, uid);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod layout_render_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use serde_json::json;
+
+    use crate::Session;
+
+    #[test]
+    fn a_layout_renders_by_id_and_the_master_without_one() {
+        let mut s = Session::with_new();
+        let layouts: Vec<u64> =
+            s.execute("document.inspect", &json!({})).unwrap()["layouts"].as_array().unwrap().iter().filter_map(|l| l["id"].as_u64()).collect();
+        assert!(layouts.len() > 1, "a new deck has several layouts");
+        let png = |s: &mut Session, p: serde_json::Value| s.execute("layout.render", &p).unwrap();
+        let first = png(&mut s, json!({"id": layouts[0], "scale": 0.25}));
+        let last = png(&mut s, json!({"id": layouts[layouts.len() - 1], "scale": 0.25}));
+        assert_eq!(first["layout"], json!(layouts[0]));
+        assert_ne!(first["png"], last["png"], "two layouts draw differently");
+        let master = png(&mut s, json!({"scale": 0.25}));
+        assert!(master["layout"].is_null() && master["master"] == json!(0));
+        let big = png(&mut s, json!({"id": layouts[0], "scale": 0.5}));
+        assert!(big["width"].as_u64() > first["width"].as_u64(), "a larger scale draws a larger picture");
+        assert!(s.execute("layout.render", &json!({"id": 999_999})).is_err());
+        assert!(s.execute("layout.render", &json!({"master": 7})).is_err());
+    }
 }
