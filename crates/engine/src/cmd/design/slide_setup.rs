@@ -194,6 +194,25 @@ pub(super) fn header_footer(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
+/// The deck's header and footer settings, as `design.headerFooter` takes them, and which of the date, footer and
+/// slide number the current slide shows (a slide can differ from the deck after an Apply to one slide).
+pub(super) fn header_footer_get(s: &mut Session, _p: &Value) -> Result<Value> {
+    let st = s.doc()?;
+    let hf = &st.doc.header_footer;
+    let shows = |k: PhType| st.current_slide().is_some_and(|sl| sl.shapes.iter().any(|x| x.ph_type() == Some(k)));
+    Ok(json!({
+        "date": hf.date,
+        "dateText": hf.date_text,
+        "dateFormat": if hf.date_format.is_empty() { "datetime1" } else { date_kind(&hf.date_format) },
+        "slideNumber": hf.slide_number,
+        "footer": hf.footer,
+        "footerText": hf.footer_text,
+        "header": hf.header,
+        "hideOnTitle": hf.hide_on_title,
+        "slide": {"date": shows(PhType::Date), "footer": shows(PhType::Footer), "slideNumber": shows(PhType::SlideNum)},
+    }))
+}
+
 /// The date field type `format` names, `datetime1` when it is empty or unknown.
 fn date_kind(format: &str) -> &str {
     if deckcraft_text::datetime::DATE_KINDS.contains(&format) { format } else { "datetime1" }
@@ -314,6 +333,19 @@ mod header_footer_date_tests {
         assert_eq!(got[0].1.as_deref(), Some(kind));
         assert!(got[0].0 == before || got[0].0 == after, "{got:?} is neither {before:?} nor {after:?}");
         got[0].0.clone()
+    }
+
+    #[test]
+    fn the_header_footer_read_gives_back_what_was_set_and_what_the_slide_shows() {
+        let mut s = Session::with_new();
+        s.execute("slide.new", &json!({})).unwrap();
+        let before = s.execute("design.headerFooter.get", &json!({})).unwrap();
+        assert_eq!(before["slide"]["footer"], false);
+        s.execute("design.headerFooter", &json!({"footerText": "Draft", "slideNumber": true, "hideOnTitle": true, "all": true})).unwrap();
+        let after = s.execute("design.headerFooter.get", &json!({})).unwrap();
+        assert_eq!((after["footer"].clone(), after["footerText"].clone()), (json!(true), json!("Draft")));
+        assert_eq!((after["slideNumber"].clone(), after["hideOnTitle"].clone()), (json!(true), json!(true)));
+        assert_eq!(after["slide"]["footer"], true, "the slide now shows the footer: {after}");
     }
 
     /// The dialog always sends `dateText`, so an Apply with no format selection reached

@@ -30,7 +30,7 @@ pub use master_view::{handout_placeholder, notes_placeholder};
 use slide_background::{background, hide_bg_graphics};
 // PLAN: assumed slide_setup::SLIDE_SIZE_RANGE: RangeInclusive<f64> (dialogs-w8)
 pub use slide_setup::{SLIDE_SIZE_RANGE, civil, date_field_text, today};
-use slide_setup::{header_footer, scale_shapes, slide_size};
+use slide_setup::{header_footer, header_footer_get, scale_shapes, slide_size};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -85,6 +85,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{date?: bool, dateText?: fixed text, slideNumber?: bool, footer?: bool, footerText?, hideOnTitle?: bool, all?: bool (default true)}",
             has_doc,
             header_footer
+        ),
+        cmd!(
+            query "design.headerFooter.get",
+            "Header and Footer Settings",
+            [],
+            None,
+            "{} → {date, dateText, dateFormat, slideNumber, footer, footerText, header, hideOnTitle, slide: {date, footer, slideNumber}}: the deck's settings as design.headerFooter takes them, and what the current slide shows",
+            has_doc,
+            header_footer_get
         ),
         cmd!(noundo "view.slideMaster", "Slide Master", ["View", "Master Views"], None, "{master?: index, layout?: index, toggle?: bool}", has_doc, master_view),
         cmd!(
