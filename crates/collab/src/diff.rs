@@ -51,7 +51,13 @@ pub(crate) fn deck_only(p: &Presentation) -> Presentation {
 }
 
 /// A field write per field that differs (`null`: absent, its default).
-fn field_changes(a: &Map<String, Value>, b: &Map<String, Value>, skip: &[&str], mut make: impl FnMut(String, Value) -> Change, out: &mut Vec<Change>) {
+fn field_changes(
+    a: &Map<String, Value>,
+    b: &Map<String, Value>,
+    skip: &[&str],
+    mut make: impl FnMut(String, Value) -> Change,
+    out: &mut Vec<Change>,
+) {
     let mut keys: Vec<&String> = a.keys().chain(b.keys()).filter(|k| !skip.contains(&k.as_str())).collect();
     keys.sort();
     keys.dedup();

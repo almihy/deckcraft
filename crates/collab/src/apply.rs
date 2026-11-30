@@ -55,8 +55,7 @@ pub(crate) fn media_value(m: &MediaItem) -> Value {
 fn media_from(v: &Value) -> Option<MediaItem> {
     let mut m: MediaItem = read(v.get("item")?.clone())?;
     let hex = v.get("hex")?.as_str()?.as_bytes();
-    let bytes: Option<Vec<u8>> =
-        hex.chunks(2).map(|p| std::str::from_utf8(p).ok().and_then(|p| u8::from_str_radix(p, 16).ok())).collect();
+    let bytes: Option<Vec<u8>> = hex.chunks(2).map(|p| std::str::from_utf8(p).ok().and_then(|p| u8::from_str_radix(p, 16).ok())).collect();
     m.data = Arc::new(bytes?);
     Some(m)
 }

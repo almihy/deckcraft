@@ -37,22 +37,60 @@ use serde_json::Value;
 pub enum Change {
     /// A top-level field of the presentation (not its slides or media) is now `value` (`null`:
     /// its default).
-    SetDeck { prop: String, value: Value },
+    SetDeck {
+        prop: String,
+        value: Value,
+    },
     /// A slide, whole (with its shapes), at `index` among the slides: new, or brought back.
-    PutSlide { slide: u32, index: usize, value: Value },
-    DeleteSlide { slide: u32 },
-    MoveSlide { slide: u32, index: usize },
+    PutSlide {
+        slide: u32,
+        index: usize,
+        value: Value,
+    },
+    DeleteSlide {
+        slide: u32,
+    },
+    MoveSlide {
+        slide: u32,
+        index: usize,
+    },
     /// A field of a slide other than its shapes.
-    SetSlide { slide: u32, prop: String, value: Value },
+    SetSlide {
+        slide: u32,
+        prop: String,
+        value: Value,
+    },
     /// A shape, whole, at `index` on its slide (top level; a group carries its children).
-    PutShape { slide: u32, shape: u32, index: usize, value: Value },
-    DeleteShape { slide: u32, shape: u32 },
-    MoveShape { slide: u32, shape: u32, index: usize },
+    PutShape {
+        slide: u32,
+        shape: u32,
+        index: usize,
+        value: Value,
+    },
+    DeleteShape {
+        slide: u32,
+        shape: u32,
+    },
+    MoveShape {
+        slide: u32,
+        shape: u32,
+        index: usize,
+    },
     /// A field of a shape (`fill`, `text`, `xfrm`…).
-    SetShape { slide: u32, shape: u32, prop: String, value: Value },
+    SetShape {
+        slide: u32,
+        shape: u32,
+        prop: String,
+        value: Value,
+    },
     /// A media item: `{"item": <MediaItem>, "hex": <bytes>}`.
-    PutMedia { media: u32, value: Value },
-    RemoveMedia { media: u32 },
+    PutMedia {
+        media: u32,
+        value: Value,
+    },
+    RemoveMedia {
+        media: u32,
+    },
 }
 
 /// What a change writes: last writer wins per target.
@@ -141,4 +179,3 @@ pub enum ServerMsg {
     /// A batch accepted (the sender's own comes back as confirmation).
     Accepted(Accepted),
 }
-

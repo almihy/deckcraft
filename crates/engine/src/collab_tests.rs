@@ -85,7 +85,10 @@ fn fill_of(n: &Net, who: usize, id: u32) -> Value {
 }
 
 fn text_of(n: &Net, who: usize, id: u32) -> String {
-    n.shape(who, id).and_then(|s| s.text).map(|t| t.paragraphs.iter().flat_map(|p| p.runs.iter().map(|r| r.text.clone())).collect()).unwrap_or_default()
+    n.shape(who, id)
+        .and_then(|s| s.text)
+        .map(|t| t.paragraphs.iter().flat_map(|p| p.runs.iter().map(|r| r.text.clone())).collect())
+        .unwrap_or_default()
 }
 
 #[test]

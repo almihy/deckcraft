@@ -145,7 +145,11 @@ impl Client {
             let inverse = diff(&next, doc);
             let (batch, msg) = self.send(forward);
             let back = Step { batch, label: step.label, inverse };
-            if redo { self.undo.push(back) } else { self.redo.push(back) }
+            if redo {
+                self.undo.push(back)
+            } else {
+                self.redo.push(back)
+            }
             let next = Arc::new(next);
             self.synced = next.clone();
             return Some((next, msg));
