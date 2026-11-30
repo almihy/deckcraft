@@ -1055,6 +1055,13 @@ impl IdSpace {
     pub fn space(&self) -> Option<u32> {
         self.0.as_ref().map(|(s, _)| *s)
     }
+    /// The next id of the space (`None`: no space, or the space is used up). Every copy sharing
+    /// the space shares the counter.
+    pub fn alloc(&self) -> Option<u32> {
+        let (space, counter) = self.0.as_ref()?;
+        let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed).checked_add(1)?;
+        (n < 1 << ID_SPACE_SHIFT).then_some(space << ID_SPACE_SHIFT | n)
+    }
 }
 
 /// A drawing guide: a vertical line at `pos` points from the slide's left edge, or a horizontal
@@ -1077,9 +1084,8 @@ impl Presentation {
     /// once every id is in use (a hostile file can arrive that way): the deck cannot grow
     /// further, and callers must refuse the change rather than duplicate ids (#407).
     pub fn alloc_id(&mut self) -> Option<u32> {
-        if let Some((space, counter)) = &self.id_space.0 {
-            let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed).checked_add(1)?;
-            return (n < 1 << ID_SPACE_SHIFT).then_some(space << ID_SPACE_SHIFT | n);
+        if self.id_space.space().is_some() {
+            return self.id_space.alloc();
         }
         let next = self.next_id.max(1).checked_add(1)?;
         self.next_id = next;

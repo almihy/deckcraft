@@ -2462,8 +2462,10 @@ name = "deckcraft-collab"
 version = "0.20.0"
 dependencies = [
  "deckcraft-model",
+ "postcard",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

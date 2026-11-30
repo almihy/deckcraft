@@ -1,181 +1,147 @@
-//! Live editing of one presentation by several people: the change sets that travel between
-//! them, how they are made and applied, and a client's state (feasibility proof, after FigCraft's
-//! `figcraft-collab` and its `docs/collab-protocol.md`).
+//! Live editing of one presentation by several people: the synced object/property model over
+//! DeckCraft's [`Presentation`], change sets, the session server's ordering and validation, the
+//! client's optimistic state with per-user undo and an offline queue, and the wire messages. Pure
+//! library: no networking, no UI (a transport moves the messages; the engine's `collab` module
+//! joins its active document to a session).
 //!
-//! The document syncs as state, not commands: a command runs once, on the client that issued
-//! it, and the difference it made ([`diff`]) is what is sent: "property P of shape S on slide L
-//! is now V", plus creating, deleting and moving slides and shapes. A server orders the batches;
-//! every client applies them in that order ([`apply`]), so conflicting writes to one property
-//! resolve last-writer-wins in server order and everyone converges.
+//! The design is FigCraft's (`storytold/figcraft`, `docs/collab-protocol.md` and `crates/collab`,
+//! MIT OR Apache-2.0 like DeckCraft): the presentation syncs as state, not commands. A command
+//! runs once, on the client that issued it, and the difference it made ([`diff`]) is what is
+//! sent: "property P of object O is now V", plus creating, moving and deleting objects. The
+//! [`Server`] orders batches (one sequence number each), validates them and rebroadcasts them;
+//! every [`Client`] applies them in that order, so conflicting writes to one property resolve
+//! last-writer-wins in server order and everyone converges. Craft apps don't depend on each
+//! other's crates, so the files are copied and adapted; each says where from.
 //!
-//! - Objects: the deck (one property per top-level field of `Presentation` other than its slides
-//!   and media: masters and their layouts travel whole), slides (one property per field but
-//!   their shapes), shapes (one property per field, keyed by slide and shape id: shape ids are
-//!   unique per slide only) and media items (whole).
-//! - Order: slides in the deck and shapes on a slide are placed at an index, applied in server
-//!   order.
-//! - A [`Client`] keeps the state the server confirmed and its own pending batches on top, and
-//!   the user's own undo history: an undo writes back what the user's step replaced, except
-//!   where someone else wrote since.
+//! What differs from FigCraft, because DeckCraft's model differs:
+//!
+//! - **Objects** ([`Obj`]): the deck's own fields, masters, layouts, slides, shapes (by owner and
+//!   id: shape ids are unique per slide, layout or master only, and a duplicated slide keeps its
+//!   shapes' ids), group children (shapes whose parent is a group), comments, animations,
+//!   sections and media. Notes and handout masters stay whole deck properties. Each object's
+//!   properties are the JSON fields of its model type (by name, so a field upstream adds syncs
+//!   without a change here); a group's box (`xfrm`) and its child space (inside `kind`) are always
+//!   written together.
+//! - **Entries**: comments, animations and sections have no id in the model, so their ids live
+//!   beside it in the [`Replica`] (taken from the creator's id space when they are added, matched
+//!   by value and then by order when an edit changes a list). A comment's replies are part of the
+//!   comment (last writer wins on them).
+//! - **Order**: every list (slides, masters, layouts, an owner's or group's shapes, comments,
+//!   animations, sections, media) is ordered by fractional position keys ([`frac`], FigCraft's).
+//!   An object's parent and key are one property (its place).
+//! - **Absent is not null**: [`Change::Clear`] makes a field absent (its default); `Set` with
+//!   `null` writes `null`.
+//! - **Id spaces**: DeckCraft ids are 32 bits and stay below 2^31 for .pptx, so a client's space
+//!   is `id >> 20` (at most 2,047 spaces over a deck's life, `deckcraft_model::MAX_ID_SPACE`); the
+//!   server hands each editor the lowest space no id in the deck uses and the session hasn't
+//!   handed out, and viewers none.
+//! - **Derived data** ([`Recompute`]): group boxes and connector ends are recomputed only by the
+//!   author of a batch that the server ordered after someone else's, and sent as a follow-up.
+//! - Values are JSON in both encodings ([`message`]: postcard with a version byte, or JSON).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
-mod apply;
-mod client;
+pub mod change;
+pub mod client;
 mod diff;
+pub mod frac;
+mod history;
+pub mod message;
+pub mod replica;
+pub mod server;
+pub mod sim;
 
-pub use apply::apply;
-pub use client::{Client, Step};
-pub use diff::diff;
+use std::collections::BTreeSet;
 
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+pub use change::{Change, Json, Obj, Owner, Target};
+pub use client::{Client, HISTORY_LIMIT};
+pub use deckcraft_model::Presentation;
+pub use diff::{Diff, diff};
+pub use history::{BatchKind, Notice};
+pub use message::{Accepted, Access, CatchUp, ClientMsg, Hello, Processed, Resume, ServerMsg};
+pub use replica::{Applied, Mode, Replica};
+pub use server::{COMMENT_ONLY, Journal, Outgoing, Server, SessionState, VIEW_ONLY};
 
-/// One change to a presentation. Values are the JSON of the model's own types.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", tag = "op")]
-pub enum Change {
-    /// A top-level field of the presentation (not its slides or media) is now `value` (`null`:
-    /// its default).
-    SetDeck {
-        prop: String,
-        value: Value,
-    },
-    /// A slide, whole (with its shapes), at `index` among the slides: new, or brought back.
-    PutSlide {
-        slide: u32,
-        index: usize,
-        value: Value,
-    },
-    DeleteSlide {
-        slide: u32,
-    },
-    MoveSlide {
-        slide: u32,
-        index: usize,
-    },
-    /// A field of a slide other than its shapes.
-    SetSlide {
-        slide: u32,
-        prop: String,
-        value: Value,
-    },
-    /// A shape, whole, at `index` on its slide (top level; a group carries its children).
-    PutShape {
-        slide: u32,
-        shape: u32,
-        index: usize,
-        value: Value,
-    },
-    DeleteShape {
-        slide: u32,
-        shape: u32,
-    },
-    MoveShape {
-        slide: u32,
-        shape: u32,
-        index: usize,
-    },
-    /// A field of a shape (`fill`, `text`, `xfrm`…).
-    SetShape {
-        slide: u32,
-        shape: u32,
-        prop: String,
-        value: Value,
-    },
-    /// A media item: `{"item": <MediaItem>, "hex": <bytes>}`.
-    PutMedia {
-        media: u32,
-        value: Value,
-    },
-    RemoveMedia {
-        media: u32,
-    },
+/// Compare secrets (tokens, keys) without stopping at the first difference.
+pub fn same_secret(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// What a change writes: last writer wins per target.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Target {
-    Deck(String),
-    /// A slide's field, or (`None`) the slide itself: whether it exists and where.
-    Slide(u32, Option<String>),
-    /// A shape's field, or (`None`) the shape itself.
-    Shape(u32, u32, Option<String>),
-    Media(u32),
+/// What can go wrong syncing.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum Error {
+    /// A change names an object that doesn't exist (or no longer does).
+    #[error("no such object {0}")]
+    Unknown(String),
+    /// A change or message is not valid.
+    #[error("{0}")]
+    Invalid(String),
+    #[error("can't encode: {0}")]
+    Encode(String),
+    #[error("can't decode: {0}")]
+    Decode(String),
+    /// The other side broke the protocol (a message out of order or out of place).
+    #[error("protocol error: {0}")]
+    Protocol(String),
 }
 
-impl Change {
-    pub fn target(&self) -> Target {
-        match self {
-            Change::SetDeck { prop, .. } => Target::Deck(prop.clone()),
-            Change::PutSlide { slide, .. } | Change::DeleteSlide { slide } | Change::MoveSlide { slide, .. } => Target::Slide(*slide, None),
-            Change::SetSlide { slide, prop, .. } => Target::Slide(*slide, Some(prop.clone())),
-            Change::PutShape { slide, shape, .. } | Change::DeleteShape { slide, shape } | Change::MoveShape { slide, shape, .. } => {
-                Target::Shape(*slide, *shape, None)
-            }
-            Change::SetShape { slide, shape, prop, .. } => Target::Shape(*slide, *shape, Some(prop.clone())),
-            Change::PutMedia { media, .. } | Change::RemoveMedia { media } => Target::Media(*media),
-        }
-    }
+/// Size limits the server enforces (and decoders use).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Largest message, binary or JSON.
+    pub max_message_bytes: usize,
+    /// Most changes in one batch.
+    pub max_changes: usize,
+    /// Most objects in a presentation.
+    pub max_objects: usize,
+    /// Most people in a session.
+    pub max_peers: usize,
+    /// Longest display name (chars).
+    pub max_name: usize,
+    /// Most accepted batches the server keeps for clients that reconnect (older ones catch up
+    /// with a snapshot).
+    pub max_log_batches: usize,
+    /// Most changes in those batches together.
+    pub max_log_changes: usize,
+    /// About how many bytes those batches may hold together ([`server::weight`]).
+    pub max_log_bytes: usize,
+}
 
-    /// Whether this change (someone else's, ordered later) overrides `mine`, so an undo of mine
-    /// must leave it alone: the same target, or the whole object `mine` is about (a slide put or
-    /// deleted takes everything on it).
-    pub fn overrides(&self, mine: &Change) -> bool {
-        let (t, m) = (self.target(), mine.target());
-        if t == m {
-            return true;
-        }
-        let whole = matches!(self, Change::PutSlide { .. } | Change::DeleteSlide { .. } | Change::PutShape { .. } | Change::DeleteShape { .. });
-        match (whole, t, m) {
-            (true, Target::Slide(a, None), Target::Slide(b, _) | Target::Shape(b, _, _)) => a == b,
-            (true, Target::Shape(a, x, None), Target::Shape(b, y, _)) => a == b && x == y,
-            _ => false,
-        }
-    }
-
-    /// The value a field write sets.
-    pub fn value(&self) -> Option<&Value> {
-        match self {
-            Change::SetDeck { value, .. } | Change::SetSlide { value, .. } | Change::SetShape { value, .. } => Some(value),
-            _ => None,
-        }
-    }
-
-    pub fn value_mut(&mut self) -> Option<&mut Value> {
-        match self {
-            Change::SetDeck { value, .. } | Change::SetSlide { value, .. } | Change::SetShape { value, .. } => Some(value),
-            _ => None,
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            max_message_bytes: 64 << 20,
+            max_changes: 500_000,
+            max_objects: 2_000_000,
+            max_peers: 256,
+            max_name: 64,
+            max_log_batches: 10_000,
+            max_log_changes: 1_000_000,
+            max_log_bytes: 64 << 20,
         }
     }
 }
 
-/// A batch the server accepted, in its order.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Accepted {
-    pub seq: u64,
-    /// Who sent it.
-    pub client: u32,
-    /// The sender's batch id.
-    pub id: u64,
-    pub changes: Vec<Change>,
+/// Brings derived data up to date after changes (group boxes following their children, connector
+/// ends following the shapes they are glued to). The engine implements it; a client runs it over
+/// its own batch when the server ordered someone else's batch first, and after an undo or redo,
+/// and sends what it changes as a follow-up batch (see [`Client::receive`]).
+pub trait Recompute {
+    /// `doc` is `before` with the objects in `touched` changed; update what depends on them.
+    fn recompute(&self, doc: &mut Presentation, before: &Presentation, touched: &BTreeSet<Obj>);
 }
 
-/// Client → server.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", tag = "t")]
-pub enum ClientMsg {
-    /// One user action's changes.
-    Batch { id: u64, changes: Vec<Change> },
+/// Leaves derived data as the authors computed it.
+pub struct NoRecompute;
+
+impl Recompute for NoRecompute {
+    fn recompute(&self, _: &mut Presentation, _: &Presentation, _: &BTreeSet<Obj>) {}
 }
 
-/// Server → client.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", tag = "t")]
-pub enum ServerMsg {
-    /// Joined as `client`; `log` is every batch accepted so far, from the shared starting deck.
-    Welcome { client: u32, log: Vec<Accepted> },
-    /// A batch accepted (the sender's own comes back as confirmation).
-    Accepted(Accepted),
-}
+#[cfg(test)]
+mod frac_tests;
+#[cfg(test)]
+mod replica_tests;
+#[cfg(test)]
+mod sim_tests;

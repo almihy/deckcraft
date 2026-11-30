@@ -3,7 +3,7 @@ name = "deckcraft-collab"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "DeckCraft live editing core: change sets between two states of a presentation, applying them, and a client's confirmed state, pending batches and per-user undo (no networking)"
+description = "DeckCraft live editing core: the presentation as synced objects and properties, change sets, fractional positions, the session server's ordering and validation, client reconciliation, per-user undo, offline queueing and reconnect, and the wire messages (no networking)"
 
 [lints]
 workspace = true
@@ -12,3 +12,5 @@ workspace = true
 deckcraft-model = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+thiserror = { workspace = true }
+postcard = { workspace = true }
