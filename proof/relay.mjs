@@ -11,13 +11,14 @@ import { createServer } from "node:http";
 import { createReadStream, existsSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { extname, join, normalize } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const require = createRequire("G:/Software Development/arqiflow/web/package.json");
 const { WebSocketServer } = require("ws");
 
 const [webDir, portArg] = process.argv.slice(2);
 const port = Number(portArg || 8791);
-const proofDir = new URL(".", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1");
+const proofDir = fileURLToPath(new URL(".", import.meta.url));
 const types = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".png": "image/png", ".json": "application/json" };
 
 let log = [];
