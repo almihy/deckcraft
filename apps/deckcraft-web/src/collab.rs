@@ -1,8 +1,10 @@
 //! Live editing in the browser (feasibility proof): `?collab=ws://host:port` joins the page's
-//! presentation to a session relay over the browser's WebSocket. Messages are JSON text; what
-//! arrives wakes egui, and each frame [`Link::pump`] hands it to the engine and sends what the
-//! engine has (`deckcraft_engine::collab`). `&undo=snapshot` keeps the engine's own snapshot
-//! undo, to show what it does to others' edits.
+//! presentation to a session server over the browser's WebSocket. Messages are the JSON form of
+//! `deckcraft_collab`'s protocol (the binary form comes with the real transport); what arrives
+//! wakes egui, and each frame [`Link::pump`] hands it to the engine and sends what the engine has
+//! (`deckcraft_engine::collab`). `&undo=snapshot` keeps the engine's own snapshot undo, to show
+//! what it does to others' edits. The proof's relay (`proof/relay.mjs`) speaks the proof's
+//! earlier messages, not these: the two-tab demo waits for the session server.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -32,7 +34,7 @@ impl Link {
                 return None;
             }
         };
-        if let Err(e) = session.collab_begin(snapshot_undo) {
+        if let Err(e) = session.collab_begin(deckcraft_engine::collab::Hello::new("", ""), snapshot_undo) {
             log::error!("collab: {e}");
             return None;
         }

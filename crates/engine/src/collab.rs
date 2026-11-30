@@ -21,7 +21,9 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use deckcraft_collab::{Client, ClientMsg, Hello, Notice, Obj, Owner, Recompute, ServerMsg, message};
+pub use deckcraft_collab::{ClientMsg, Hello, ServerMsg};
+
+use deckcraft_collab::{Client, Notice, Obj, Owner, Recompute, message};
 use deckcraft_model::{Presentation, Shape, ShapeKind, Xfrm};
 use serde_json::{Value, json};
 
@@ -79,12 +81,92 @@ impl Recompute for EngineRecompute {
             let ids: BTreeSet<u32> =
                 touched.iter().filter_map(|o| matches!(o, Obj::Shape(w, _) if *w == owner).then(|| o.own_id()).flatten()).collect();
             let Some(list) = owner_shapes_mut(doc, owner) else { continue };
+            if has_empty_group(list, 0) {
+                drop_empty_groups(list, 0);
+            }
             refit_touched(list, &ids, 0);
         }
         for s in slides {
             let Some(i) = doc.slide_index(deckcraft_model::SlideId(s)) else { continue };
             crate::connect::reroute(doc, &Selection { slide: i, ..Default::default() });
+            drop_orphan_animations(doc, i);
         }
+        if touched.iter().any(|o| matches!(o, Obj::Slide(_) | Obj::Section(_))) {
+            fix_sections(doc);
+        }
+    }
+}
+
+/// Whether a group in `list` was left with nothing inside (two people deleting its last shapes
+/// at once).
+fn has_empty_group(list: &[Shape], depth: usize) -> bool {
+    depth <= crate::cmd::arrange::MAX_GROUP_DEPTH * 2
+        && list.iter().any(|s| match &s.kind {
+            ShapeKind::Group { children, .. } => (children.is_empty() && s.diagram.is_none()) || has_empty_group(children, depth + 1),
+            _ => false,
+        })
+}
+
+/// Remove groups left empty, as deleting a group's last shapes does.
+fn drop_empty_groups(list: &mut Vec<Shape>, depth: usize) {
+    if depth > crate::cmd::arrange::MAX_GROUP_DEPTH * 2 {
+        return;
+    }
+    for s in list.iter_mut() {
+        if let ShapeKind::Group { children, .. } = &mut s.kind {
+            drop_empty_groups(children, depth + 1);
+        }
+    }
+    list.retain(|s| !matches!(&s.kind, ShapeKind::Group { children, .. } if children.is_empty() && s.diagram.is_none()));
+}
+
+/// Animations of shapes no longer on slide `i` go, and effects triggered by one fall back to the
+/// main sequence (as deleting the shape does).
+fn drop_orphan_animations(doc: &mut Presentation, i: usize) {
+    let Some(sl) = doc.slides.get(i) else { return };
+    let here = |id: deckcraft_model::ShapeId| sl.shape(id).is_some();
+    if sl.animations.iter().all(|a| here(a.shape) && a.trigger.is_none_or(here)) {
+        return;
+    }
+    let Some(sl) = doc.slides.get_mut(i) else { return };
+    let sl = Arc::make_mut(sl);
+    let mut ids = BTreeSet::new();
+    deckcraft_model::walk(&sl.shapes, &mut |s, _| {
+        ids.insert(s.id.0);
+    });
+    sl.animations.retain(|a| ids.contains(&a.shape.0));
+    for a in sl.animations.iter_mut().filter(|a| a.trigger.is_some_and(|t| !ids.contains(&t.0))) {
+        a.trigger = None;
+    }
+}
+
+/// Sections stay in step with the slides (as the editor keeps them): every slide in one section,
+/// in deck order, a slide no section holds joining the section of the slide before it.
+fn fix_sections(doc: &mut Presentation) {
+    if doc.sections.is_empty() {
+        return;
+    }
+    let order: std::collections::HashMap<deckcraft_model::SlideId, usize> = doc.slides.iter().enumerate().map(|(i, s)| (s.id, i)).collect();
+    let mut sections = doc.sections.clone();
+    let mut seen = std::collections::HashSet::new();
+    for sec in &mut sections {
+        sec.slides.retain(|id| order.contains_key(id) && seen.insert(*id));
+    }
+    for (i, s) in doc.slides.iter().enumerate() {
+        if seen.contains(&s.id) {
+            continue;
+        }
+        let before = i.checked_sub(1).and_then(|j| doc.slides.get(j)).map(|x| x.id);
+        let at = before.and_then(|b| sections.iter().position(|x| x.slides.contains(&b))).unwrap_or(0);
+        if let Some(sec) = sections.get_mut(at) {
+            sec.slides.push(s.id);
+        }
+    }
+    for sec in &mut sections {
+        sec.slides.sort_by_key(|id| order.get(id).copied().unwrap_or(usize::MAX));
+    }
+    if sections != doc.sections {
+        doc.sections = sections;
     }
 }
 

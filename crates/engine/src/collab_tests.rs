@@ -608,7 +608,32 @@ fn random_session(seed: u64, people: usize, rounds: usize, drops: bool) -> usize
     }
     n.settle();
     n.agree();
+    invariants(n.server.document(), seed);
     n.refused
+}
+
+/// What the editor keeps true of a deck, which concurrent edits must not break (the author of
+/// the later batch repairs it): ids unique and layouts there, no empty groups, animations of
+/// shapes that exist, every slide in one section.
+fn invariants(doc: &Presentation, seed: u64) {
+    assert!(doc.validate().is_empty(), "seed {seed}: {:?}", doc.validate());
+    for s in &doc.slides {
+        deckcraft_model::walk(&s.shapes, &mut |x, _| {
+            let empty = matches!(&x.kind, deckcraft_model::ShapeKind::Group { children, .. } if children.is_empty());
+            assert!(!empty || x.diagram.is_some(), "seed {seed}: an empty group on slide {}", s.id);
+        });
+        for a in &s.animations {
+            assert!(s.shape(a.shape).is_some(), "seed {seed}: an animation of a missing shape on slide {}", s.id);
+        }
+    }
+    if !doc.sections.is_empty() {
+        for s in &doc.slides {
+            let n = doc.sections.iter().filter(|x| x.slides.contains(&s.id)).count();
+            assert_eq!(n, 1, "seed {seed}: slide {} is in {n} sections", s.id);
+        }
+        let all: usize = doc.sections.iter().map(|x| x.slides.len()).sum();
+        assert_eq!(all, doc.slides.len(), "seed {seed}: sections name slides that are gone");
+    }
 }
 
 #[test]

@@ -99,6 +99,31 @@ pub struct Server {
     journal: Option<Vec<Journal>>,
 }
 
+/// Slides keep a layout that exists: a slide made or given a layout that isn't there (someone
+/// deleted it meanwhile) is refused, and so is deleting a layout slides still use (as the editor
+/// refuses it). Slides whose layout was already missing before the batch are left as they are.
+fn check_layouts(before: &Replica, after: &Replica, applied: &crate::Applied) -> Result<(), Error> {
+    let layouts: BTreeSet<u32> = after.document().masters.iter().flat_map(|m| m.layouts.iter().map(|l| l.id.0)).collect();
+    let layout_of = |r: &Replica, s: u32| r.document().slides.iter().find(|x| x.id.0 == s).map(|x| x.layout.0);
+    for o in &applied.touched {
+        let Obj::Slide(s) = o else { continue };
+        if let Some(l) = layout_of(after, *s)
+            && !layouts.contains(&l)
+            && layout_of(before, *s) != Some(l)
+        {
+            return Err(Error::Invalid("the slide's layout was deleted by someone else".into()));
+        }
+    }
+    for o in &applied.deleted {
+        if let Obj::Layout(l) = o
+            && after.document().slides.iter().any(|x| x.layout.0 == *l)
+        {
+            return Err(Error::Invalid("slides use this layout".into()));
+        }
+    }
+    Ok(())
+}
+
 /// A random 64-bit number (session ids and resume secrets) from the standard library's hasher
 /// keys and the clock.
 fn random_u64() -> u64 {
@@ -467,6 +492,7 @@ impl Server {
         if next.object_count() > self.limits.max_objects {
             return Err(Error::Invalid(format!("more than {} objects", self.limits.max_objects)));
         }
+        check_layouts(&self.state, &next, &applied)?;
         for c in changes {
             if let Change::Create { obj, .. } = c {
                 self.deleted.remove(obj);

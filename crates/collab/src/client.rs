@@ -632,33 +632,23 @@ impl Client {
         let ups: Vec<Obj> = touched.iter().filter_map(|o| self.confirmed.up(*o)).collect();
         touched.extend(ups);
         let before = self.confirmed.document().clone();
+        self.rebuild();
         self.repair(&before, &touched, recompute)
     }
 
-    /// This client's batch landed after someone else's: recompute derived data over what it
-    /// touched and queue what changes (minus properties a later pending batch writes anyway).
+    /// This client's batch landed after someone else's (or was refused): recompute derived data
+    /// over what it touched and queue what changes. The follow-up goes out after every batch
+    /// still pending, so it is computed on what the server will have then: the view (FigCraft
+    /// computes it on the confirmed state and leaves out what later batches write; with values
+    /// that hang together, such as sections and the slides they hold, half a repair breaks them).
     fn repair(&mut self, before: &Presentation, touched: &BTreeSet<Obj>, recompute: &dyn Recompute) -> Result<(), Error> {
-        let fix = self.recomputed(&self.confirmed, before, touched, recompute)?;
-        let later: BTreeSet<(Obj, String)> = self
-            .pending
-            .iter()
-            .flat_map(|p| &p.changes)
-            .filter_map(|c| match c {
-                Change::Set { obj, prop, .. } | Change::Clear { obj, prop } => Some((*obj, prop.clone())),
-                _ => None,
-            })
-            .collect();
-        let changes: Vec<Change> = fix
-            .changes
-            .into_iter()
-            .filter(|c| !matches!(c, Change::Set { obj, prop, .. } | Change::Clear { obj, prop } if later.contains(&(*obj, prop.clone()))))
-            .collect();
-        if changes.is_empty() {
+        let fix = self.recomputed(&self.view, before, touched, recompute)?;
+        if fix.changes.is_empty() {
             return Ok(());
         }
-        let _ = self.view.apply(&changes, Mode::Lenient);
+        self.view = fix.replica;
         self.keep_ids();
-        self.queue(changes, BatchKind::FollowUp, None);
+        self.queue(fix.changes, BatchKind::FollowUp, None);
         Ok(())
     }
 }
