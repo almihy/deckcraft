@@ -44,6 +44,8 @@ pub fn start() {
             log::warn!("?host=parent needs a framing page on the same origin; saves download instead");
         }
         let app_bridge = bridge.clone();
+        // The host's workspace: the query wins over the canvas's attribute.
+        let workspace = query_param("workspace").or_else(|| canvas.get_attribute("data-workspace"));
         let mut options = eframe::WebOptions::default();
         if query_has("webgl")
             && let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup
@@ -101,6 +103,11 @@ pub fn start() {
                         }
                     } else if let Err(e) = app.run("file.new", serde_json::json!({})) {
                         log::error!("new presentation: {e}");
+                    }
+                    if let Some(workspace) = &workspace
+                        && let Err(e) = app.run("view.workspace", serde_json::json!({"workspace": workspace}))
+                    {
+                        log::warn!("workspace {workspace}: {e}");
                     }
                     if query_has("show") {
                         app.start_show(0, false);
@@ -210,7 +217,12 @@ impl eframe::App for WebShell {
         self.app.raw_input_hook(ctx, raw);
     }
 
+    /// Show the app, then tell the hosting page what the frame changed: a click or a drag changes the selection during
+    /// this pass, so reporting here sends it without waiting for another frame.
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.app.ui(ui);
+        if let Some(bridge) = &self.bridge {
+            bridge.report_events(&self.app);
+        }
     }
 }

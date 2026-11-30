@@ -44,7 +44,7 @@ Coordinates are slide points (1/72 inch; a 16:9 slide is 960 × 540) unless note
 | `ui.accessTree` | `{}` | Return the main window's settled accessibility tree, waiting for a presented tree when necessary |
 | `ui.window` | `{maximized: bool, window?: docWindow\|presenter}` | Maximize or restore the named window, or the main window when omitted; refused where window commands are unavailable (desktop only) |
 | `ui.wheel` / `ui.drop` / `ui.capsLock` | Library synthetic-input parameters | Wheel input, file drops and Caps Lock state through the window host |
-| `ui.set` | `{tab?, view?, pane?, notes?, zoom?, dark?, recent?, palette?: {query, selected?}, backstage?: {page?, query?, exportTask?, fileType?, printLayout?, printRange?}, paneWidth?, thumbsWidth?, notesHeight?, caretBlink?, presenterView?, handoutPerPage?, …}` | Set UI state and return the full state. Pane sizes are finite numbers in points, clamped to the supported ranges. `caretBlink: false` requests a solid editor caret; true inherits the motion policy. `recent` is a list of paths. Palette selection is a displayed-result ordinal, excluding headings and dividers; it is normalized by the palette. File-page keyboard focus uses `ui.focus` on the entry label |
+| `ui.set` | `{tab?, view?, pane?, notes?, zoom?, dark?, recent?, palette?: {query, selected?}, backstage?: {page?, query?, exportTask?, fileType?, printLayout?, printRange?}, paneWidth?, thumbsWidth?, notesHeight?, caretBlink?, presenterView?, handoutPerPage?, workspace?: full\|canvas, …}` | Set UI state and return the full state. `workspace: canvas` (the `view.workspace` command) shows the slide canvas alone, with no title bar, ribbon, panes or status bar, for a page that draws its own tools; it is reported in `ui.inspect`'s `ui` and never restored from saved settings. Pane sizes are finite numbers in points, clamped to the supported ranges. `caretBlink: false` requests a solid editor caret; true inherits the motion policy. `recent` is a list of paths. Palette selection is a displayed-result ordinal, excluding headings and dividers; it is normalized by the palette. File-page keyboard focus uses `ui.focus` on the entry label |
 | `ui.notify` | `{text, kind?: toast\|status}` | Post a notice; the default kind is `toast` |
 | `ui.dialog.open` | `{id, params?, fields?}` | Open a dialog through its registered implementation; `fields` pre-fills its fields, and `tab` among them picks the tab Bullets and Action Settings open on. Columns `spacing` and Paragraph `before`, `after` and `by` are in inches; Paragraph also takes `align` (`left`, `center`, `right`, `justify`, `justLow`, `distributed`), `special` (`none`, `first`, `hanging`), `spaceBefore` and `spaceAfter` |
 | `ui.dialog.set` / `ui.dialog.confirm` / `ui.dialog.cancel` / `ui.dialog.close` | Dialog selector and fields for `set` | Edit or answer the real hosted dialog; closing follows its cancel path. A value may be text: a number field takes its digits, a check box `1`/`0` or `true`/`false`. Some dialogs also take these names: Find `text` (Find what), Hyperlink `mode: slide` (a place in this document), Action Settings `kind` (`none`, `program`, `playMedia` or a hyperlink target such as `url`), Paragraph `lineKind` (`multiple` or `exactly`) and `lineValue`, Tabs `stops` as `position:align\|…` (inches; `l`, `ctr`, `r`, `dec`), Reuse Slides `off{index}: 1` (untick a slide). A value outside a field's range is refused at `set` |
@@ -85,3 +85,17 @@ its group path; text actions also identify the paragraph/run and run text, plus 
 for table text. Actions report their `event` (`click`, `hover`, `textLink`, or `textHover`),
 `type`, `target`, and full `hyperlink`. Inspection never runs an action. A slide without actions
 returns `"actions": []`.
+
+## Host events (browser)
+
+The browser build hosted by a page (`?host=parent` in a frame, or `data-host="page"`) also tells the page, after a
+frame that changed them and at most once a frame each, what it would otherwise poll for. Over `postMessage` the
+fields sit beside `type`; on a page host they are the `detail` of a `CustomEvent` named by `type` on the canvas.
+
+| `type` | Fields |
+|---|---|
+| `deckcraft:selection` | `{selection, slideId}`: `selection` as `document.inspect` reports it; `slideId` the current slide's id |
+| `deckcraft:changed` | `{opened, order, slides: {changed, added, removed}, reordered, deck}`: slide ids; `order` every slide id in order; `opened: true` for a document the page has not heard of; `deck` the deck-level parts that changed (`size`, `theme`, `layouts`, `masters`, `sections`, `notesMaster`, `handoutMaster`, `headerFooter`, `show`, `properties`, `tags`) |
+| `deckcraft:state` | `{undo: {enabled, label}, redo: {enabled, label}, tool, zoom, fit, dirty}`: `label` the step Undo or Redo would take; `zoom` screen points per slide point; `fit` whether the zoom follows the canvas |
+
+`?workspace=canvas` in the page's URL, or `data-workspace="canvas"` on the canvas, starts it in the canvas workspace.

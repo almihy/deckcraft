@@ -11,7 +11,8 @@
 //! - preferences are not persisted.
 //!
 //! URL query flags: `?webgl` forces the WebGL2 backend instead of WebGPU; `?blank` starts with an
-//! empty presentation instead of the sample deck; `?show` starts the slide show.
+//! empty presentation instead of the sample deck; `?show` starts the slide show; `?workspace=canvas` (or
+//! `data-workspace="canvas"` on the canvas) shows the slide canvas alone, for a page that draws its own tools.
 //! `?host=parent` (inside an `<iframe>`) talks to a same-origin parent page instead: it sends the
 //! presentation to open and stores what DeckCraft saves (`host`), and `&author=` names the user
 //! for comments.
@@ -20,6 +21,8 @@
 
 #[cfg(any(target_arch = "wasm32", test))]
 mod api;
+#[cfg(any(target_arch = "wasm32", test))]
+mod events;
 #[cfg(target_arch = "wasm32")]
 mod host;
 #[cfg(target_arch = "wasm32")]

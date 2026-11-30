@@ -29,6 +29,21 @@
 //! - `deckcraft:dirty` whenever unsaved changes appear or go away, `deckcraft:failed` when the
 //!   app couldn't start or refused a file of 2 GiB or larger.
 //!
+//! - `deckcraft:selection`, `deckcraft:changed` and `deckcraft:state` (to the host) after a frame that changed them,
+//!   each at most once a frame, so the host follows the editor without polling `window.deckcraft`:
+//!   - `selection`: `{ selection, slideId }`, `selection` as `document.inspect` reports it (`slide` index, `slides`,
+//!     `shapes` ids, `text`, `cells`, `target`) and `slideId` the current slide's id.
+//!   - `changed`: `{ opened, order, slides: { changed, added, removed }, reordered, deck }`, slide ids. `order` is every
+//!     slide id in order. `opened: true` is a document the host has not heard of (the first frame, a file it sent):
+//!     everything in it is new. `deck` names the deck-level parts that changed: `size`, `theme`, `layouts`,
+//!     `masters`, `sections`, `notesMaster`, `handoutMaster`, `headerFooter`, `show`, `properties`, `tags`.
+//!   - `state`: `{ undo: { enabled, label }, redo: { enabled, label }, tool, zoom, fit, dirty }`, `label` the step
+//!     Undo or Redo would take, `zoom` screen points per slide point and `fit` whether it follows the canvas.
+//!
+//!   With `data-host="page"` they are `CustomEvent`s on the canvas with these fields as `detail`, as the other messages.
+//!   The bridge's own messages go through `craft::web_host`; these are posted here, the same way, until that crate
+//!   takes app-defined kinds.
+//!
 //! In host mode the app starts with an empty presentation instead of the sample, which gives way to
 //! the first file the host sends; the host guards leaving the page, and `?author=` names the user
 //! for comments.
@@ -36,8 +51,12 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use craft::web_host::Mode;
 use craft::web_host::web::{FileData, Host, Message};
 use deckcraft_ui_egui::SlideApp;
+use wasm_bindgen::JsValue;
+
+use crate::events::{View, Watch};
 
 /// The app id in the host messages (`deckcraft:ready`).
 const APP: &str = "deckcraft";
@@ -56,6 +75,10 @@ pub struct Bridge {
     host: Rc<Host>,
     /// Files the host sent (the name, if it sent one), waiting for the next frame.
     opened: Rc<RefCell<Vec<(Option<String>, Vec<u8>)>>>,
+    /// The canvas, where a page host hears this app's events.
+    canvas: web_sys::HtmlCanvasElement,
+    /// What the host was last told about the selection, the document and the editor's state.
+    watch: Rc<RefCell<Watch>>,
 }
 
 impl Bridge {
@@ -63,7 +86,7 @@ impl Bridge {
     /// `data-host="page"` on the canvas, an unframed `?host=parent` page (it stays the normal app
     /// with downloads), or a parent on another origin.
     pub fn detect(canvas: &web_sys::HtmlCanvasElement) -> Option<Self> {
-        Host::connect(APP, canvas).map(|host| Self { host: Rc::new(host), opened: Rc::default() })
+        Host::connect(APP, canvas).map(|host| Self { host: Rc::new(host), opened: Rc::default(), canvas: canvas.clone(), watch: Rc::default() })
     }
 
     /// `?author=`: the host's name for the user signs new comments.
@@ -96,6 +119,43 @@ impl Bridge {
     /// repeat a state it already reported).
     pub fn report_dirty(&self, app: &SlideApp) {
         self.host.post_dirty(app.session.documents().iter().any(|d| d.is_dirty()));
+    }
+
+    /// After each frame: tell the host what changed in the selection, the document and the editor's state.
+    pub fn report_events(&self, app: &SlideApp) {
+        let view = View { zoom: app.canvas_scale(), fit: app.ui.zoom.is_none() };
+        let events = self.watch.borrow_mut().poll(&app.session, &view);
+        for (kind, fields) in events {
+            if let Err(error) = self.post_event(kind, &fields) {
+                log::warn!("couldn't send deckcraft:{kind}: {error}");
+            }
+        }
+    }
+
+    /// Post `deckcraft:<kind>` with `fields` the way `craft::web_host` posts its messages: to the same-origin parent
+    /// (which `Host::connect` checked), or as a `CustomEvent` on the canvas.
+    fn post_event(&self, kind: &str, fields: &serde_json::Value) -> Result<(), String> {
+        let error = |e: JsValue| e.as_string().unwrap_or_else(|| format!("{e:?}"));
+        let message_type = format!("{APP}:{kind}");
+        match self.host.mode() {
+            Mode::Parent => {
+                let window = web_sys::window().ok_or("no window")?;
+                let parent = window.parent().map_err(error)?.ok_or("no parent")?;
+                let origin = window.location().origin().map_err(error)?;
+                let mut message = fields.clone();
+                if let Some(object) = message.as_object_mut() {
+                    object.insert("type".into(), serde_json::Value::String(message_type));
+                }
+                let message = js_sys::JSON::parse(&message.to_string()).map_err(error)?;
+                parent.post_message(&message, &origin).map_err(error)
+            }
+            Mode::Page => {
+                let init = web_sys::CustomEventInit::new();
+                init.set_detail(&js_sys::JSON::parse(&fields.to_string()).map_err(error)?);
+                let event = web_sys::CustomEvent::new_with_event_init_dict(&message_type, &init).map_err(error)?;
+                self.canvas.dispatch_event(&event).map(|_| ()).map_err(error)
+            }
+        }
     }
 
     /// Hear `deckcraft:open` and queue the file for the next frame.
