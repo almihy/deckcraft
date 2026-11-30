@@ -11,9 +11,9 @@ use crate::{Result, Session};
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "document.inspect", "Inspect Presentation", [], None, "{} → slides with titles, layouts, shape counts; selection; size; theme", has_doc, document),
-        cmd!(query "slide.inspect", "Inspect Slide", [], None, "{index?} → the slide's shapes with ids, kinds, boxes, text, fills, animations, transition, notes (text, and notesBody with its formatting)", has_doc, slide),
+        cmd!(query "slide.inspect", "Inspect Slide", [], None, "{index?} → the slide's shapes with ids, kinds, boxes, text, fills, animations, transition, notes (text, and notesBody with its formatting), tags", has_doc, slide),
         cmd!(query "slide.actions", "Inspect Slide Actions", [], None, "{index?} → {index, slideId, actions: [{owner, event, type, target, hyperlink}]}; lists shape click/hover actions and text-run links/hover actions (including table cells) without executing them", has_doc, actions),
-        cmd!(query "shape.inspect", "Inspect Shape", [], None, "{id} → full shape JSON plus its effective box", has_doc, shape),
+        cmd!(query "shape.inspect", "Inspect Shape", [], None, "{id} → full shape JSON plus its effective box and its tags as {name: value}", has_doc, shape),
         cmd!(query "commands.list", "List Commands", [], None, "{filter?: substring} → [{id, label, params, enabled}]", always, commands),
     ]
 }
@@ -88,6 +88,9 @@ pub fn shape_summary(ctx: Option<&Ctx>, sh: &Shape, depth: usize) -> Value {
         if !sh.descr.is_empty() {
             o.insert("altText".into(), json!(sh.descr));
         }
+        if !sh.tags.is_empty() {
+            o.insert("tags".into(), super::tags::tags_value(&sh.tags));
+        }
         match &sh.kind {
             ShapeKind::Table(t) => {
                 o.insert("table".into(), json!({"rows": t.n_rows(), "cols": t.n_cols(), "style": t.style, "cells": t.rows.iter().map(|r| r.cells.iter().map(|c| c.text.text()).collect::<Vec<_>>()).collect::<Vec<_>>()}));
@@ -134,6 +137,7 @@ fn slide(s: &mut Session, p: &Value) -> Result<Value> {
         "notesBody": sl.notes,
         "comments": sl.comments.len(),
         "hidden": sl.hidden,
+        "tags": super::tags::tags_value(&sl.tags),
     }))
 }
 
@@ -207,7 +211,7 @@ fn shape(s: &mut Session, p: &Value) -> Result<Value> {
         id_param(p, "id", "shape.inspect")?.or_else(|| st.selection.shapes.first().copied()).ok_or_else(|| bad("shape.inspect", "missing `id`"))?;
     let sh = st.shape(id).ok_or_else(|| bad("shape.inspect", format!("no shape {id}")))?;
     let x = xfrm_of(&st.doc, &st.selection, sh);
-    Ok(json!({"shape": serde_json::to_value(sh).unwrap_or_default(), "box": x}))
+    Ok(json!({"shape": serde_json::to_value(sh).unwrap_or_default(), "box": x, "tags": super::tags::tags_value(&sh.tags)}))
 }
 
 fn commands(s: &mut Session, p: &Value) -> Result<Value> {
