@@ -1,61 +1,190 @@
-//! Live editing between sessions in one process: an ordering relay, two people, the four cases
-//! the proof answers (both adding at once, a move arriving, undo after someone else's edit, an
-//! edit landing in a box being typed in).
+//! Live editing between sessions in one process, through the session server of
+//! `deckcraft_collab` and the binary messages: both adding at once, a move arriving, undo after
+//! someone else's edit, an edit landing in a box being typed in, a late joiner, a dropped
+//! connection, a refused edit; and random real commands from several people converging.
 
-use deckcraft_collab::{Accepted, ClientMsg, ServerMsg};
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use deckcraft_collab::sim::Rng;
+use deckcraft_collab::{ClientMsg, Hello, Limits, Outgoing, Server, message};
 use deckcraft_model::{Presentation, ShapeId};
 use serde_json::{Value, json};
 
-use crate::Session;
+use crate::{Session, Target};
 
-/// A relay: numbers each batch in arrival order and sends it to everyone, the sender included.
+fn sample() -> Presentation {
+    let mut s = Session::new();
+    crate::sample::open_sample(&mut s).unwrap();
+    (*s.doc().unwrap().doc).clone()
+}
+
+/// A session server and the people in it. Messages travel in the binary form, one link each way
+/// per person, in order, each after a random delay (`max_delay` 0: at once, in the order sent).
 struct Net {
-    log: Vec<Accepted>,
+    server: Server,
     peers: Vec<Session>,
+    /// Each person's client id at the server (after their hello).
+    ids: Vec<Option<u32>>,
+    online: Vec<bool>,
+    /// The current connection has been welcomed.
+    joined: Vec<bool>,
+    up: Vec<VecDeque<(u64, Vec<u8>)>>,
+    down: Vec<VecDeque<(u64, Vec<u8>)>>,
+    rng: Rng,
+    now: u64,
+    max_delay: u64,
+    refused: usize,
 }
 
 impl Net {
     fn new(people: usize, snapshot_undo: bool) -> Net {
-        let mut net = Net { log: vec![], peers: vec![] };
-        for i in 0..people {
-            let mut s = Session::new();
-            crate::sample::open_sample(&mut s).unwrap();
-            s.collab_begin(snapshot_undo).unwrap();
-            let welcome = ServerMsg::Welcome { client: i as u32 + 1, log: net.log.clone() };
-            s.collab_receive(&serde_json::to_string(&welcome).unwrap());
-            assert!(s.collab_sync().is_empty());
-            net.peers.push(s);
-        }
-        net
+        Net::with(people, snapshot_undo, 0, 0)
     }
 
-    /// Everyone sends what they have; the relay orders it peer by peer (as if they all sent at the
-    /// same moment and peer 0's arrived first) and delivers until nothing is left to send.
-    fn settle(&mut self) {
-        loop {
-            let mut sent = vec![];
-            for (i, p) in self.peers.iter_mut().enumerate() {
-                for text in p.collab_sync() {
-                    sent.push((i as u32 + 1, text));
-                }
-            }
-            if sent.is_empty() {
-                return;
-            }
-            for (client, text) in sent {
-                let ClientMsg::Batch { id, changes } = serde_json::from_str(&text).unwrap();
-                let a = Accepted { seq: self.log.len() as u64 + 1, client, id, changes };
-                self.log.push(a.clone());
-                let msg = serde_json::to_string(&ServerMsg::Accepted(a)).unwrap();
-                for p in &mut self.peers {
-                    p.collab_receive(&msg);
-                }
+    fn with(people: usize, snapshot_undo: bool, seed: u64, max_delay: u64) -> Net {
+        let mut n = Net {
+            server: Server::new(sample(), "", Limits::default()),
+            peers: vec![],
+            ids: vec![],
+            online: vec![],
+            joined: vec![],
+            up: vec![],
+            down: vec![],
+            rng: Rng::new(seed),
+            now: 0,
+            max_delay,
+            refused: 0,
+        };
+        for _ in 0..people {
+            n.join(snapshot_undo);
+        }
+        n.settle();
+        n
+    }
+
+    /// Someone opens the deck (theirs is the sample as it was; the server's welcome replaces it).
+    fn join(&mut self, snapshot_undo: bool) -> usize {
+        let mut s = Session::new();
+        crate::sample::open_sample(&mut s).unwrap();
+        s.collab_begin(Hello::new("", &format!("Person {}", self.peers.len() + 1)), snapshot_undo).unwrap();
+        self.peers.push(s);
+        self.ids.push(None);
+        self.online.push(true);
+        self.joined.push(false);
+        self.up.push(VecDeque::new());
+        self.down.push(VecDeque::new());
+        let i = self.peers.len() - 1;
+        self.pump(i);
+        i
+    }
+
+    fn due(&mut self, last: Option<u64>) -> u64 {
+        let d = if self.max_delay == 0 { 0 } else { 1 + self.rng.next_u64() % self.max_delay };
+        (self.now + d).max(last.unwrap_or(0))
+    }
+
+    /// Person `i`'s session sends what it has.
+    fn pump(&mut self, i: usize) {
+        // A host syncs every frame, connected or not (offline, edits queue in the client).
+        let out = self.peers[i].collab_sync_bytes();
+        if !self.online[i] {
+            return;
+        }
+        for m in out {
+            let t = self.due(self.up[i].back().map(|x| x.0));
+            self.up[i].push_back((t, m));
+        }
+    }
+
+    fn route(&mut self, out: Vec<Outgoing>) {
+        for o in out {
+            let (msg, to): (_, Vec<usize>) = match o {
+                Outgoing::To(id, m) => (m, (0..self.peers.len()).filter(|i| self.ids[*i] == Some(id)).collect()),
+                Outgoing::All(m) => (m, (0..self.peers.len()).collect()),
+                Outgoing::Others(id, m) => (m, (0..self.peers.len()).filter(|i| self.ids[*i] != Some(id)).collect()),
+            };
+            self.refused += usize::from(matches!(msg, deckcraft_collab::ServerMsg::Reject { .. }));
+            let bytes = message::encode(&msg).unwrap();
+            // Only to connections that have said hello (a reconnecting one hears nothing before its
+            // welcome).
+            let to: Vec<usize> = to.into_iter().filter(|i| self.online[*i] && self.joined[*i]).collect();
+            for i in to {
+                let t = self.due(self.down[i].back().map(|x| x.0));
+                self.down[i].push_back((t, bytes.clone()));
             }
         }
+    }
+
+    /// Deliver the next message due. False when none is.
+    fn step(&mut self) -> bool {
+        let next = (0..self.peers.len())
+            .flat_map(|i| [(self.up[i].front().map(|x| x.0), 0u8, i), (self.down[i].front().map(|x| x.0), 1u8, i)])
+            .filter_map(|(t, d, i)| t.map(|t| (t, d, i)))
+            .min();
+        let Some((t, dir, i)) = next else { return false };
+        self.now = self.now.max(t);
+        if dir == 0 {
+            let (_, bytes) = self.up[i].pop_front().unwrap();
+            let msg: ClientMsg = message::decode(&bytes, usize::MAX).unwrap();
+            let out = match msg {
+                ClientMsg::Hello(h) => {
+                    let (id, out) = self.server.join(h).unwrap();
+                    self.ids[i] = Some(id);
+                    self.joined[i] = true;
+                    out
+                }
+                m => self.server.receive(self.ids[i].unwrap(), m),
+            };
+            self.route(out);
+        } else {
+            let (_, bytes) = self.down[i].pop_front().unwrap();
+            self.peers[i].collab_receive_bytes(&bytes);
+            self.pump(i);
+        }
+        true
+    }
+
+    /// Everyone sends what they have and everything is delivered.
+    fn settle(&mut self) {
+        loop {
+            for i in 0..self.peers.len() {
+                self.pump(i);
+            }
+            if !self.step() {
+                return;
+            }
+            while self.step() {}
+        }
+    }
+
+    fn disconnect(&mut self, i: usize) {
+        if !self.online[i] {
+            return;
+        }
+        self.online[i] = false;
+        self.joined[i] = false;
+        self.up[i].clear();
+        self.down[i].clear();
+        self.peers[i].collab_disconnect();
+        if let Some(id) = self.ids[i] {
+            self.server.leave(id);
+        }
+    }
+
+    fn reconnect(&mut self, i: usize) {
+        if self.online[i] {
+            return;
+        }
+        self.online[i] = true;
+        self.peers[i].collab_reconnect();
+        self.pump(i);
     }
 
     fn run(&mut self, who: usize, id: &str, p: Value) -> Value {
-        self.peers[who].execute(id, &p).unwrap()
+        let r = self.peers[who].execute(id, &p).unwrap();
+        self.pump(who);
+        r
     }
 
     fn doc(&self, who: usize) -> &Presentation {
@@ -66,12 +195,15 @@ impl Net {
         self.doc(who).slides[0].shapes.iter().find(|s| s.id == ShapeId(id)).cloned()
     }
 
-    /// Everyone has the same slides (compared as saved; the document properties hold each
-    /// one's own creation time).
+    /// Everyone shows exactly the server's presentation, and is caught up.
     fn agree(&self) {
-        let first = serde_json::to_value(&self.doc(0).slides).unwrap();
-        for i in 1..self.peers.len() {
-            assert_eq!(first, serde_json::to_value(&self.doc(i).slides).unwrap(), "peer {i} differs");
+        for (i, p) in self.peers.iter().enumerate() {
+            let live = p.collab().unwrap();
+            let c = live.client.as_ref().unwrap_or_else(|| panic!("peer {i} never joined: {:?}", live.broken));
+            assert!(live.broken.is_none(), "peer {i}: {:?}", live.broken);
+            assert_eq!((c.seq(), c.pending()), (self.server.seq(), 0), "peer {i} is behind");
+            assert!(c.view() == self.server.replica(), "peer {i}: {}", deckcraft_collab::sim::describe(self.server.replica(), c.view()));
+            assert!(Arc::ptr_eq(&p.doc().unwrap().doc, c.document()), "peer {i} shows the session's view");
         }
     }
 }
@@ -119,9 +251,9 @@ fn a_move_arrives_and_leaves_other_slides_shared() {
     let x = n.shape(1, a).unwrap().xfrm.unwrap();
     assert!((x.x - 300.0).abs() < 1e-6 && (x.y - 250.0).abs() < 1e-6, "{x:?}");
     let after = &n.peers[1].doc().unwrap().doc;
-    assert!(!std::sync::Arc::ptr_eq(&before.slides[0], &after.slides[0]));
+    assert!(!Arc::ptr_eq(&before.slides[0], &after.slides[0]));
     for i in 1..after.slides.len() {
-        assert!(std::sync::Arc::ptr_eq(&before.slides[i], &after.slides[i]), "slide {i} was copied");
+        assert!(Arc::ptr_eq(&before.slides[i], &after.slides[i]), "slide {i} was copied");
     }
     // Not an undo step of the receiver's.
     assert_eq!(n.peers[1].collab_status()["undo"], 0);
@@ -220,7 +352,7 @@ fn typing_in_the_same_box_last_writer_wins_on_the_text() {
     n.run(0, "text.insert", json!({"text": "Alpha"}));
     n.settle();
     n.run(1, "text.edit", json!({"id": t, "end": true}));
-    // Both type at the same moment; the relay orders A's first.
+    // Both type at the same moment; the server orders A's first.
     n.run(0, "text.insert", json!({"text": " one"}));
     n.run(1, "text.insert", json!({"text": " two"}));
     n.settle();
@@ -304,24 +436,208 @@ fn undo_of_a_delete_brings_the_shape_back() {
 }
 
 #[test]
-fn a_late_joiner_catches_up_from_the_log() {
+fn a_late_joiner_gets_the_deck_as_it_is_and_allocates_from_its_own_space() {
     let mut n = Net::new(2, false);
     let x = id_of(&n.run(0, "shape.insert", json!({"preset": "rect", "rect": [100, 100, 200, 100]})));
     n.run(1, "slide.new", json!({"layout": "titleAndContent", "title": "From B"}));
     n.settle();
     n.run(0, "shape.fill", json!({"id": x, "color": "#ff0000"}));
     n.settle();
-    let mut c = Session::new();
-    crate::sample::open_sample(&mut c).unwrap();
-    c.collab_begin(false).unwrap();
-    c.collab_receive(&serde_json::to_string(&ServerMsg::Welcome { client: 3, log: n.log.clone() }).unwrap());
-    assert!(c.collab_sync().is_empty());
-    n.peers.push(c);
+    n.join(false);
+    n.settle();
     n.agree();
     let y = id_of(&n.run(2, "shape.insert", json!({"preset": "rect", "rect": [300, 300, 100, 100]})));
     assert_eq!(y >> deckcraft_model::ID_SPACE_SHIFT, 3);
     n.settle();
     n.agree();
+}
+
+#[test]
+fn two_people_comment_on_one_slide_at_once_and_both_comments_stay() {
+    let mut n = Net::new(2, false);
+    n.run(0, "comment.add", json!({"text": "From A", "x": 10, "y": 10}));
+    n.run(1, "comment.add", json!({"text": "From B", "x": 20, "y": 20}));
+    n.settle();
+    n.agree();
+    let texts: Vec<String> = n.doc(0).slides[0].comments.iter().map(|c| c.text.clone()).collect();
+    assert!(texts.contains(&"From A".to_string()) && texts.contains(&"From B".to_string()), "{texts:?}");
+    // Each one's undo takes away only their own comment.
+    n.run(0, "edit.undo", json!({}));
+    n.settle();
+    n.agree();
+    let texts: Vec<String> = n.doc(1).slides[0].comments.iter().map(|c| c.text.clone()).collect();
+    assert!(!texts.contains(&"From A".to_string()) && texts.contains(&"From B".to_string()), "{texts:?}");
+}
+
+#[test]
+fn two_people_editing_different_shapes_of_one_group_both_stay_and_its_box_fits_both() {
+    let mut n = Net::new(2, false);
+    let a = id_of(&n.run(0, "shape.insert", json!({"preset": "rect", "rect": [100, 100, 100, 100]})));
+    let b = id_of(&n.run(0, "shape.insert", json!({"preset": "rect", "rect": [300, 100, 100, 100]})));
+    let g = id_of(&n.run(0, "arrange.group", json!({"ids": [a, b]})));
+    n.settle();
+    // At the same moment: A moves one child left, B moves the other right.
+    n.run(0, "shape.setBounds", json!({"x": 20, "y": 100, "w": 100, "h": 100, "ids": [a]}));
+    n.run(1, "shape.setBounds", json!({"x": 500, "y": 100, "w": 100, "h": 100, "ids": [b]}));
+    n.settle();
+    n.agree();
+    let group = n.shape(0, g).unwrap();
+    let deckcraft_model::ShapeKind::Group { children, .. } = &group.kind else { panic!("not a group") };
+    let xs: Vec<f64> = children.iter().map(|c| c.xfrm.unwrap().x).collect();
+    assert!(xs.contains(&20.0) || xs.iter().any(|x| (x - 20.0).abs() < 1e-6), "A's move stays: {xs:?}");
+    let box_ = group.xfrm.unwrap();
+    assert!(box_.x <= 20.0 + 1e-6 && box_.x + box_.w >= 600.0 - 1e-6, "the group's box fits both moves: {box_:?}");
+}
+
+#[test]
+fn edits_made_while_disconnected_go_out_on_reconnect() {
+    let mut n = Net::new(2, false);
+    let x = id_of(&n.run(0, "shape.insert", json!({"preset": "rect", "rect": [100, 100, 200, 100]})));
+    n.settle();
+    n.disconnect(0);
+    n.run(0, "shape.fill", json!({"id": x, "color": "#ff0000"}));
+    n.run(1, "slide.new", json!({"layout": "titleAndContent", "title": "While A was away"}));
+    n.settle();
+    assert_eq!(n.peers[0].collab_status()["pending"], 1, "A's fill waits");
+    n.reconnect(0);
+    n.settle();
+    n.agree();
+    assert_ne!(fill_of(&n, 1, x), Value::Null, "A's offline fill reached B");
+}
+
+#[test]
+fn a_refused_edit_rolls_back_with_a_notice() {
+    let mut n = Net::new(2, false);
+    let x = id_of(&n.run(0, "shape.insert", json!({"preset": "rect", "rect": [100, 100, 200, 100]})));
+    n.settle();
+    // B deletes it while A fills it; B's delete is ordered first.
+    n.run(1, "edit.delete", json!({"ids": [x]}));
+    n.run(0, "shape.fill", json!({"id": x, "color": "#ff0000"}));
+    // Deliver B's first: hold A's back until B's is in.
+    let a_up = std::mem::take(&mut n.up[0]);
+    while n.step() {}
+    n.up[0] = a_up;
+    n.settle();
+    n.agree();
+    assert!(n.shape(0, x).is_none());
+    let notices = n.peers[0].collab_take_notices();
+    assert!(notices.iter().any(|m| m.contains("couldn't be applied")), "{notices:?}");
+}
+
+/// One random real command by person `i` (some fail: that is fine, they change nothing).
+fn random_command(n: &mut Net, i: usize, rng: &mut Rng) {
+    let doc = n.peers[i].doc().unwrap().doc.clone();
+    let slides = doc.slides.len();
+    // A slide to work on (the person moves to it, which is theirs alone).
+    if rng.chance(0.3) && slides > 0 {
+        let st = n.peers[i].doc_mut().unwrap();
+        st.selection = crate::Selection { slide: rng.below(slides), ..Default::default() };
+    }
+    let st = n.peers[i].doc().unwrap();
+    let si = st.selection.slide.min(slides.saturating_sub(1));
+    let shapes: Vec<u32> = doc.slides.get(si).map(|s| s.shapes.iter().map(|x| x.id.0).collect()).unwrap_or_default();
+    let pick = |rng: &mut Rng| rng.pick(&shapes).copied().unwrap_or(0);
+    let coord = |rng: &mut Rng| rng.below(800) as f64;
+    let comments = doc.slides.get(si).map_or(0, |s| s.comments.len());
+    let anims = doc.slides.get(si).map_or(0, |s| s.animations.len());
+    let (id, p): (&str, Value) = match rng.below(24) {
+        0 | 1 => (
+            "shape.insert",
+            json!({"preset": if rng.chance(0.5) { "rect" } else { "ellipse" }, "rect": [coord(rng), coord(rng), 50 + rng.below(200), 50 + rng.below(100)]}),
+        ),
+        2 | 3 => ("shape.fill", json!({"id": pick(rng), "color": format!("#{:06x}", rng.below(0xFFFFFF))})),
+        4 | 5 => ("shape.setBounds", json!({"x": coord(rng), "y": coord(rng), "w": 80, "h": 60, "ids": [pick(rng)]})),
+        6 => ("edit.delete", json!({"ids": [pick(rng)]})),
+        7 => ("arrange.group", json!({"ids": [pick(rng), pick(rng)]})),
+        8 => ("arrange.ungroup", json!({"ids": [pick(rng)]})),
+        9 => ("slide.new", json!({"layout": "titleAndContent", "title": format!("S{}", rng.below(99))})),
+        10 => ("slide.duplicate", json!({"index": si})),
+        11 if slides > 2 => ("slide.delete", json!({"index": si})),
+        12 => ("slide.move", json!({"from": si, "to": rng.below(slides.max(1))})),
+        13 => ("comment.add", json!({"text": format!("c{}", rng.below(99)), "x": coord(rng), "y": coord(rng)})),
+        14 if comments > 0 => ("comment.reply", json!({"index": rng.below(comments), "text": "reply"})),
+        15 if comments > 0 => ("comment.delete", json!({"index": rng.below(comments)})),
+        16 => ("animation.add", json!({"effect": if rng.chance(0.5) { "fade" } else { "zoom" }, "ids": [pick(rng)]})),
+        17 if anims > 1 => ("animation.move", json!({"index": rng.below(anims), "to": rng.below(anims)})),
+        18 => ("section.add", json!({"name": format!("Part {}", rng.below(9)), "at": si})),
+        19 => ("shape.connect", json!({"from": pick(rng), "to": pick(rng)})),
+        20 => ("edit.duplicate", json!({"ids": [pick(rng)]})),
+        21 => {
+            // A shape on a layout (Slide Master view), then back to the slides.
+            let k = rng.below(doc.masters.first().map_or(1, |m| m.layouts.len().max(1)));
+            n.peers[i].doc_mut().unwrap().selection.target = Target::Layout { master: 0, layout: k };
+            let _ = n.peers[i].execute("shape.insert", &json!({"preset": "rect", "rect": [coord(rng), coord(rng), 40, 40]}));
+            n.peers[i].doc_mut().unwrap().selection = crate::Selection::default();
+            n.pump(i);
+            return;
+        }
+        22 => ("edit.undo", json!({})),
+        23 => ("edit.redo", json!({})),
+        _ => ("text.edit", json!({"id": pick(rng)})),
+    };
+    let _ = n.peers[i].execute(id, &p);
+    if id == "text.edit" {
+        let _ = n.peers[i].execute("text.insert", &json!({"text": "typed"}));
+        n.peers[i].doc_mut().unwrap().selection.text = None;
+    }
+    n.pump(i);
+}
+
+/// People making random real commands with random delivery and dropped connections end with
+/// exactly the server's presentation. Returns how many batches the server refused.
+fn random_session(seed: u64, people: usize, rounds: usize, drops: bool) -> usize {
+    let mut n = Net::with(people, false, seed, 8);
+    let mut rng = Rng::new(seed ^ 0x5eed);
+    for _ in 0..rounds {
+        let i = rng.below(people);
+        if drops && rng.chance(0.08) {
+            if n.online[i] {
+                n.disconnect(i);
+            } else {
+                n.reconnect(i);
+            }
+        } else {
+            random_command(&mut n, i, &mut rng);
+        }
+        for _ in 0..rng.below(5) {
+            n.step();
+        }
+    }
+    for i in 0..people {
+        n.reconnect(i);
+    }
+    n.settle();
+    n.agree();
+    n.refused
+}
+
+#[test]
+fn one_person_making_random_commands_is_never_refused() {
+    for seed in 0..6 {
+        assert_eq!(random_session(seed, 1, 80, false), 0, "seed {seed}: a command made something the server refused");
+    }
+}
+
+#[test]
+fn random_commands_from_several_people_converge() {
+    for seed in 10..16 {
+        random_session(seed, 3, 70, false);
+    }
+}
+
+#[test]
+fn random_commands_with_dropped_connections_converge() {
+    for seed in 20..26 {
+        random_session(seed, 3, 70, true);
+    }
+}
+
+#[test]
+#[ignore = "longer run for development: cargo test -p deckcraft-engine collab_tests -- --ignored"]
+fn many_random_sessions_converge() {
+    for seed in 100..160 {
+        random_session(seed, 4, 150, true);
+    }
 }
 
 /// Ids in a real file: how high they go (client spaces start at 1 << 20).
@@ -339,4 +655,6 @@ fn ids_in_a_real_pptx() {
         }
     });
     println!("ids: {all}, highest {max}, at or above 2^20: {high}, next_id {}", p.next_id);
+    let s = Server::new(p, "", Limits::default());
+    println!("objects {}", s.replica().object_count());
 }

@@ -1,64 +1,205 @@
-//! Live editing (feasibility proof): the active presentation joined to a session server that
-//! orders everyone's batches (`deckcraft_collab`). The host moves the messages: it hands what
-//! arrives to [`Session::collab_receive`] and sends what [`Session::collab_sync`] returns.
+//! Live editing: the active presentation joined to a session server that orders everyone's
+//! batches (`deckcraft_collab`). The host moves the messages, over whatever transport: it hands
+//! what arrives to [`Session::collab_receive_msg`] (or the binary or JSON forms) and sends what
+//! [`Session::collab_sync_msgs`] returns.
 //!
 //! - Local edits, however they happen (commands, pointer gestures, typing), are found by
-//!   comparing the document with the last synced state once they are finished
-//!   ([`Session::collab_sync`]); nothing in the command path changes.
-//! - Someone else's batch replaces the document without an undo step of the user's
-//!   ([`Session::collab_receive`] then [`Session::collab_sync`]); it waits while a pointer
-//!   gesture or an input method composition is under way.
+//!   comparing the document with the session's view once they are finished
+//!   ([`Session::collab_sync_msgs`]); nothing in the command path changes.
+//! - The first welcome replaces the document with the session's; someone else's batch replaces
+//!   it without an undo step of the user's. Both wait while a pointer gesture or an input method
+//!   composition is under way.
 //! - In a session, `edit.undo` / `edit.redo` undo the user's own steps
 //!   ([`deckcraft_collab::Client::undo`]), unless the host asked for the engine's own snapshot
 //!   undo (to show what that does to others' edits).
+//! - Derived data (group boxes, connector ends) is recomputed by the author only
+//!   ([`EngineRecompute`]), when the server ordered someone else's batch before theirs.
+//! - A dropped connection keeps the user editing: [`Session::collab_disconnect`], then
+//!   [`Session::collab_reconnect`] queues the hello that resumes, and the edits made meanwhile go
+//!   out after the welcome.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use deckcraft_collab::{Client, ServerMsg};
-use deckcraft_model::Presentation;
+use deckcraft_collab::{Client, ClientMsg, Hello, Notice, Obj, Owner, Recompute, ServerMsg, message};
+use deckcraft_model::{Presentation, Shape, ShapeKind, Xfrm};
 use serde_json::{Value, json};
 
-use crate::{DocState, Result, Session, clamp_selection};
+use crate::{DocState, Result, Selection, Session, clamp_selection};
+
+/// The most bytes a message from the server may have.
+const MAX_MESSAGE: usize = 64 << 20;
 
 /// The live session of the active document.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Live {
     /// `None` until the server's welcome.
     pub client: Option<Client>,
     /// The document's uid in the session.
     uid: u64,
+    /// What the connection says first (and again, with a resume, on reconnecting).
+    hello: Hello,
     inbox: VecDeque<ServerMsg>,
-    outbox: Vec<String>,
+    outbox: Vec<ClientMsg>,
     /// Keep the engine's snapshot undo in the session (to show what it does to others' edits).
     pub snapshot_undo: bool,
     /// Remote batches applied, and messages that couldn't be read.
     pub applied: u64,
     pub unreadable: u64,
+    /// Why the connection can't go on (a protocol error): the host should join again.
+    pub broken: Option<String>,
+    /// Things to tell the user (refused edits…), until the host takes them.
+    pub notices: Vec<String>,
+}
+
+/// The engine's derived data, recomputed over what a batch touched: the box of every group
+/// whose children changed (it follows its children, as `refit_groups` keeps it in single-user
+/// editing) and the ends of connectors on the slides touched.
+pub struct EngineRecompute;
+
+impl Recompute for EngineRecompute {
+    fn recompute(&self, doc: &mut Presentation, _before: &Presentation, touched: &BTreeSet<Obj>) {
+        let mut slides: BTreeSet<u32> = BTreeSet::new();
+        let mut owners: BTreeSet<Owner> = BTreeSet::new();
+        for o in touched {
+            match o {
+                Obj::Slide(s) => {
+                    slides.insert(*s);
+                }
+                Obj::Shape(owner, _) => {
+                    owners.insert(*owner);
+                    if let Owner::Slide(s) = owner {
+                        slides.insert(*s);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for owner in owners {
+            let ids: BTreeSet<u32> =
+                touched.iter().filter_map(|o| matches!(o, Obj::Shape(w, _) if *w == owner).then(|| o.own_id()).flatten()).collect();
+            let Some(list) = owner_shapes_mut(doc, owner) else { continue };
+            refit_touched(list, &ids, 0);
+        }
+        for s in slides {
+            let Some(i) = doc.slide_index(deckcraft_model::SlideId(s)) else { continue };
+            crate::connect::reroute(doc, &Selection { slide: i, ..Default::default() });
+        }
+    }
+}
+
+fn owner_shapes_mut(doc: &mut Presentation, o: Owner) -> Option<&mut Vec<Shape>> {
+    match o {
+        Owner::Slide(s) => doc.slides.iter_mut().find(|x| x.id.0 == s).map(|x| &mut Arc::make_mut(x).shapes),
+        Owner::Master(m) => doc.masters.iter_mut().find(|x| x.id.0 == m).map(|x| &mut Arc::make_mut(x).shapes),
+        Owner::Layout(l) => {
+            let m = doc.masters.iter().position(|x| x.layouts.iter().any(|y| y.id.0 == l))?;
+            Arc::make_mut(doc.masters.get_mut(m)?).layouts.iter_mut().find(|y| y.id.0 == l).map(|y| &mut y.shapes)
+        }
+    }
+}
+
+/// Refit, innermost first, the groups in `list` that were touched or hold something touched.
+/// Returns whether anything in `list` was touched.
+fn refit_touched(list: &mut [Shape], touched: &BTreeSet<u32>, depth: usize) -> bool {
+    if depth > crate::cmd::arrange::MAX_GROUP_DEPTH * 2 {
+        return false;
+    }
+    let mut any = false;
+    for sh in list.iter_mut() {
+        let mut hit = touched.contains(&sh.id.0);
+        if let ShapeKind::Group { children, .. } = &mut sh.kind {
+            let inside = refit_touched(children, touched, depth + 1);
+            if (inside || hit) && sh.diagram.is_none() {
+                refit_group(sh);
+            }
+            hit |= inside;
+        }
+        any |= hit;
+    }
+    any
+}
+
+/// A group's box and child space around its children, keeping them where they are on the slide.
+fn refit_group(sh: &mut Shape) {
+    let Some(group) = sh.xfrm else { return };
+    let ShapeKind::Group { children, child } = &mut sh.kind else { return };
+    let xs: Vec<Xfrm> = children.iter().filter_map(|c| c.xfrm).collect();
+    let Some(u) = crate::cmd::arrange::union_bounds(&xs) else { return };
+    if ![u.x0, u.y0, u.x1, u.y1].iter().all(|v| v.is_finite()) {
+        return;
+    }
+    let union = Xfrm::new(u.x0, u.y0, u.width(), u.height());
+    let same = [(union.x, child.x), (union.y, child.y), (union.w, child.w), (union.h, child.h)].iter().all(|(a, b)| (a - b).abs() < 1e-6);
+    if same {
+        return;
+    }
+    let placed = crate::cmd::arrange::child_to_parent(&group, child, &union);
+    *child = union;
+    sh.xfrm = Some(Xfrm { x: placed.x, y: placed.y, w: placed.w, h: placed.h, rot: group.rot, flip_h: group.flip_h, flip_v: group.flip_v });
 }
 
 impl Session {
-    /// Join the active document to a live session (the host then connects and passes the
-    /// server's messages in).
-    pub fn collab_begin(&mut self, snapshot_undo: bool) -> Result<()> {
+    /// Join the active document to a live session: the host connects and sends the hello that
+    /// the next [`Session::collab_sync_msgs`] returns, then passes the server's messages in.
+    pub fn collab_begin(&mut self, hello: Hello, snapshot_undo: bool) -> Result<()> {
         let uid = self.doc()?.uid;
-        self.collab = Some(Box::new(Live { uid, snapshot_undo, ..Default::default() }));
+        self.collab = Some(Box::new(Live {
+            client: None,
+            uid,
+            outbox: vec![ClientMsg::Hello(hello.clone())],
+            hello,
+            inbox: VecDeque::new(),
+            snapshot_undo,
+            applied: 0,
+            unreadable: 0,
+            broken: None,
+            notices: vec![],
+        }));
         Ok(())
+    }
+
+    /// Leave the session: the document stays as it is and allocates ids from its own counter
+    /// again; undo starts over with the engine's own history.
+    pub fn collab_end(&mut self) {
+        let Some(live) = self.collab.take() else { return };
+        if let Some(st) = self.docs.iter_mut().find(|d| d.uid == live.uid) {
+            Arc::make_mut(&mut st.doc).set_id_space(None);
+            st.history = crate::History { limit: st.history.limit, byte_limit: st.history.byte_limit, ..Default::default() };
+        }
     }
 
     pub fn collab(&self) -> Option<&Live> {
         self.collab.as_deref()
     }
 
-    /// A message from the server (JSON text). Applied by the next [`Session::collab_sync`].
+    /// A message from the server. Applied by the next [`Session::collab_sync_msgs`].
+    pub fn collab_receive_msg(&mut self, msg: ServerMsg) {
+        if let Some(live) = self.collab.as_deref_mut() {
+            live.inbox.push_back(msg);
+        }
+    }
+
+    /// A message from the server in the binary form.
+    pub fn collab_receive_bytes(&mut self, bytes: &[u8]) {
+        match message::decode::<ServerMsg>(bytes, MAX_MESSAGE) {
+            Ok(m) => self.collab_receive_msg(m),
+            Err(e) => self.unreadable(&e.to_string()),
+        }
+    }
+
+    /// A message from the server in the JSON form.
     pub fn collab_receive(&mut self, text: &str) {
-        let Some(live) = self.collab.as_deref_mut() else { return };
-        match serde_json::from_str::<ServerMsg>(text) {
-            Ok(m) => live.inbox.push_back(m),
-            Err(e) => {
-                live.unreadable += 1;
-                log::warn!("collab: unreadable message: {e}");
-            }
+        match message::decode_json::<ServerMsg>(text, MAX_MESSAGE) {
+            Ok(m) => self.collab_receive_msg(m),
+            Err(e) => self.unreadable(&e.to_string()),
+        }
+    }
+
+    fn unreadable(&mut self, e: &str) {
+        if let Some(live) = self.collab.as_deref_mut() {
+            live.unreadable += 1;
+            log::warn!("collab: unreadable message: {e}");
         }
     }
 
@@ -69,12 +210,11 @@ impl Session {
     }
 
     /// Send the user's finished edits and apply what arrived. Returns the messages to send.
-    pub fn collab_sync(&mut self) -> Vec<String> {
+    pub fn collab_sync_msgs(&mut self) -> Vec<ClientMsg> {
         let busy = self.live_doc().is_none_or(|(_, st)| st.interaction.is_some() || st.composition.is_some());
         if !busy {
             self.collab_capture();
-            loop {
-                let Some(msg) = self.collab.as_deref_mut().and_then(|l| l.inbox.pop_front()) else { break };
+            while let Some(msg) = self.collab.as_deref_mut().and_then(|l| l.inbox.pop_front()) {
                 self.collab_apply(msg);
             }
             self.collab_capture();
@@ -82,51 +222,109 @@ impl Session {
         self.collab.as_deref_mut().map(|l| std::mem::take(&mut l.outbox)).unwrap_or_default()
     }
 
+    /// [`Session::collab_sync_msgs`] in the JSON form.
+    pub fn collab_sync(&mut self) -> Vec<String> {
+        self.collab_sync_msgs().iter().filter_map(|m| message::encode_json(m).ok()).collect()
+    }
+
+    /// [`Session::collab_sync_msgs`] in the binary form.
+    pub fn collab_sync_bytes(&mut self) -> Vec<Vec<u8>> {
+        self.collab_sync_msgs().iter().filter_map(|m| message::encode(m).ok()).collect()
+    }
+
+    /// The connection dropped: the user goes on editing; what they do waits for
+    /// [`Session::collab_reconnect`].
+    pub fn collab_disconnect(&mut self) {
+        let Some(live) = self.collab.as_deref_mut() else { return };
+        // What was on its way out is gone with the connection; the client sends again what the
+        // server didn't get.
+        live.outbox.clear();
+        live.inbox.clear();
+        if let Some(c) = live.client.as_mut() {
+            c.disconnect();
+        }
+    }
+
+    /// A new connection is up: the next [`Session::collab_sync_msgs`] says hello with this
+    /// client's id and last sequence number (or as new, before the first welcome).
+    pub fn collab_reconnect(&mut self) {
+        let Some(live) = self.collab.as_deref_mut() else { return };
+        let hello = live.hello.clone();
+        live.outbox = vec![match live.client.as_mut() {
+            Some(c) => c.reconnect(hello),
+            None => ClientMsg::Hello(hello),
+        }];
+        live.broken = None;
+    }
+
+    /// What the user should hear about (refused edits, work lost to a restarted session).
+    pub fn collab_take_notices(&mut self) -> Vec<String> {
+        self.collab.as_deref_mut().map(|l| std::mem::take(&mut l.notices)).unwrap_or_default()
+    }
+
     /// The user's edit since the last sync, as a batch.
     fn collab_capture(&mut self) {
         let label = self.journal.last().map(|(id, _)| id.clone()).unwrap_or_default();
         let Some((live, st)) = self.live_doc() else { return };
         let Some(client) = live.client.as_mut() else { return };
+        if Arc::ptr_eq(&st.doc, client.document()) {
+            return;
+        }
         // A document put back from before the session (snapshot undo) allocates from the
         // client's id space again.
-        if st.doc.id_space.space() != Some(client.id()) {
-            Arc::make_mut(&mut st.doc).set_id_space(Some(client.id()));
+        if st.doc.id_space.space() != client.document().id_space.space() {
+            Arc::make_mut(&mut st.doc).id_space = client.document().id_space.clone();
         }
-        if let Some(msg) = client.local(&st.doc, &label)
-            && let Ok(text) = serde_json::to_string(&msg)
+        match client.edit_with(&st.doc, Some(&label)) {
+            Ok(msg) => live.outbox.extend(msg),
+            Err(e) => {
+                // An edit that can't be described (it shouldn't happen): show the session's view.
+                log::warn!("collab: an edit couldn't be sent: {e}");
+                let view = client.document().clone();
+                set_view(st, view);
+            }
+        }
+        // The view is the document as edited (the same one, unless it took the client's id
+        // space): share it, so the next sync sees no change.
+        if let Some(c) = live.client.as_ref()
+            && !Arc::ptr_eq(&st.doc, c.document())
         {
-            live.outbox.push(text);
+            st.doc = c.document().clone();
         }
     }
 
     fn collab_apply(&mut self, msg: ServerMsg) {
         let Some((live, st)) = self.live_doc() else { return };
-        let view = match msg {
-            ServerMsg::Welcome { client, log } => {
-                let doc = Arc::make_mut(&mut st.doc);
-                doc.set_id_space(Some(client));
-                let mut c = Client::new(client, st.doc.clone());
-                let mut view = None;
-                for a in log {
-                    view = c.receive(a).or(view);
-                    live.applied += 1;
+        let before = live.client.as_ref().map(|c| c.document().clone());
+        match (live.client.as_mut(), msg) {
+            (None, w @ ServerMsg::Welcome { .. }) => match Client::join(w) {
+                Ok(c) => {
+                    live.client = Some(c);
+                    // The history from before the session holds documents the others never had.
+                    st.history = crate::History { limit: st.history.limit, byte_limit: st.history.byte_limit, ..Default::default() };
                 }
-                live.client = Some(c);
-                // The history from before the session holds documents the others never had.
-                st.history = crate::History { limit: st.history.limit, byte_limit: st.history.byte_limit, ..Default::default() };
-                view
-            }
-            ServerMsg::Accepted(a) => {
-                let Some(c) = live.client.as_mut() else { return };
-                if a.client != c.id() {
-                    live.applied += 1;
+                Err(e) => live.broken = Some(e.to_string()),
+            },
+            (None, ServerMsg::Refused { reason }) => live.broken = Some(reason),
+            (None, _) => {}
+            (Some(c), msg) => {
+                let remote = matches!(&msg, ServerMsg::Changes(a) if a.author != c.id());
+                match c.receive(msg, &EngineRecompute) {
+                    Ok(out) => {
+                        live.outbox.extend(out);
+                        live.applied += u64::from(remote);
+                    }
+                    Err(e) => live.broken = Some(e.to_string()),
                 }
-                c.receive(a)
             }
-        };
-        if let Some(view) = view {
-            set_view(st, view);
-            self.text_edit_session = None;
+        }
+        if let Some(c) = live.client.as_mut() {
+            live.notices.extend(c.take_notices().iter().map(Notice::message));
+            let view = c.document().clone();
+            if before.is_none_or(|b| !Arc::ptr_eq(&b, &view)) && !Arc::ptr_eq(&st.doc, &view) {
+                set_view(st, view);
+                self.text_edit_session = None;
+            }
         }
     }
 
@@ -139,14 +337,18 @@ impl Session {
         self.collab_capture();
         let (live, st) = self.live_doc()?;
         let client = live.client.as_mut()?;
-        let label = if redo { client.redo_steps().last() } else { client.undo_steps().last() }.map(|s| s.label.clone()).unwrap_or_default();
-        let Some((doc, msg)) = (if redo { client.redo(&st.doc) } else { client.undo(&st.doc) }) else {
-            return Some(Ok(json!({"label": Value::Null})));
-        };
-        if let Ok(text) = serde_json::to_string(&msg) {
-            live.outbox.push(text);
+        let label = if redo { client.redo_labels().last() } else { client.undo_labels().last() }.map(str::to_string);
+        let before = client.document().clone();
+        let out = if redo { client.redo(&EngineRecompute) } else { client.undo(&EngineRecompute) };
+        match out {
+            Ok(msgs) => live.outbox.extend(msgs),
+            Err(e) => return Some(Err(crate::EngineError::Other(format!("undo: {e}")))),
         }
-        set_view(st, doc);
+        let view = client.document().clone();
+        if Arc::ptr_eq(&before, &view) {
+            return Some(Ok(json!({"label": Value::Null})));
+        }
+        set_view(st, view);
         self.text_edit_session = None;
         Some(Ok(json!({"label": label, "own": true})))
     }
@@ -157,11 +359,14 @@ impl Session {
         let c = live.client.as_ref();
         json!({
             "client": c.map(Client::id),
+            "online": c.map(Client::is_online),
+            "seq": c.map(Client::seq),
             "pending": c.map(Client::pending),
-            "undo": c.map(|c| c.undo_steps().len()),
-            "redo": c.map(|c| c.redo_steps().len()),
+            "undo": c.map(|c| c.history_len().0),
+            "redo": c.map(|c| c.history_len().1),
             "applied": live.applied,
-            "skipped": c.map(|c| c.skipped),
+            "unreadable": live.unreadable,
+            "broken": live.broken,
             "snapshotUndo": live.snapshot_undo,
         })
     }
