@@ -96,6 +96,29 @@ fields sit beside `type`; on a page host they are the `detail` of a `CustomEvent
 |---|---|
 | `deckcraft:selection` | `{selection, slideId}`: `selection` as `document.inspect` reports it; `slideId` the current slide's id |
 | `deckcraft:changed` | `{opened, order, slides: {changed, added, removed}, reordered, deck}`: slide ids; `order` every slide id in order; `opened: true` for a document the page has not heard of; `deck` the deck-level parts that changed (`size`, `theme`, `layouts`, `masters`, `sections`, `notesMaster`, `handoutMaster`, `headerFooter`, `show`, `properties`, `tags`) |
-| `deckcraft:state` | `{undo: {enabled, label}, redo: {enabled, label}, tool, zoom, fit, dirty}`: `label` the step Undo or Redo would take; `zoom` screen points per slide point; `fit` whether the zoom follows the canvas |
+| `deckcraft:state` | `{undo: {enabled, label}, redo: {enabled, label}, tool, zoom, fit, dirty, pane, formatTab, crop}`: `label` the step Undo or Redo would take; `zoom` screen points per slide point; `fit` whether the zoom follows the canvas; `pane` the task pane shown or asked for (`format`, `animation`, `background`, `selection`, …, or null), including from the context menu's Format Shape… and Format Background…; `formatTab` the Format pane's tab; `crop` the id of the picture in crop mode, or null |
+
+A page that draws its own panel in place of a pane puts the request back with `view.pane {pane: null}`, so the next
+request for the same pane changes `pane` again and is heard.
+
+The page can also send:
+
+| `type` | Fields |
+|---|---|
+| `deckcraft:focus` | none: the canvas takes the keyboard (Ctrl+S and the other shortcuts), unless the app is typing in its own text field. Framed, the canvas also takes it when the page focuses the frame and nothing in it has focus |
 
 `?workspace=canvas` in the page's URL, or `data-workspace="canvas"` on the canvas, starts it in the canvas workspace.
+
+## Reads and modes for a page's own panel
+
+Engine commands, run through `engine.execute` (or `window.deckcraft.execute` in the browser):
+
+| Command | Params → result | Notes |
+|---|---|---|
+| `format.state` | `{}` → `{font, size, bold, …, color, highlight, characterSpacing, caps, spaceBefore, spaceAfter, bullet, level, indentLeft, firstLineIndent, anchor, autofit}` | Effective values at the caret or the first selected shape's first paragraph. `color` and `highlight` are `#RRGGBB` (`color` `none` for unfilled text, `highlight` null without one); `bullet` is `{type: none\|char\|number\|picture, char?, scheme?, startAt?}`; `anchor` `top\|middle\|bottom` (`justified`, `distributed` from a file) and `autofit` `none\|shrink\|resize` as `format.anchor` and `format.autofit` take them (`autofit` null in a table cell). With no text to format the added keys are null |
+| `design.headerFooter.get` | `{}` → `{date, dateText, dateFormat, slideNumber, footer, footerText, header, hideOnTitle, slide: {date, footer, slideNumber}}` | The deck's settings by the names `design.headerFooter` takes; `slide` is what the current slide shows |
+| `shape.inspect` | `{id}` → `{shape, box, tags, picture?, table?}` | A picture adds `picture: {brightness, contrast, sharpness, saturation, grayscale, recolor, transparentColor, transparency, crop: {left, top, right, bottom}, artistic, style}`: `recolor` a `picture.recolors` id (`none` without one, null for a recolour no preset makes), `style` a `picture.styles` id or null. Colour temperature is not modelled, so it is not reported. A table adds `table: {style, headerRow, totalRow, bandedRows, firstColumn, lastColumn, bandedColumns}` by the names `table.style` and `table.options` take |
+| `layout.render` | `{id?, master?, scale?, edit?, transparentBackground?}` → `{png, width, height, master, layout}` | A layout by id (`document.inspect`'s `layouts`, which lists the first master's), or with no `id` the master at index `master` (0). `edit` (default true) draws the placeholders with their prompts, as Slide Master view does |
+| `icon.render` | `{name? \| names?, size?, color?}` → `{name, label, category, svg}`, or `{icons: [...]}` | The Insert icons (`insert.icons`) as SVG documents `size` pixels square (24), stroked in `color` (`#RRGGBB` or `currentColor`, the default). Without `name` or `names` every icon |
+| `picture.cropMode` | `{on?, id?}` → `{cropping}` | Enter (selecting the picture) or leave crop mode; no `on` toggles. In crop mode the picture's handles crop instead of resizing, dragging the picture moves it inside the crop, and Esc, Enter or a press elsewhere leaves it. `deckcraft:state`'s `crop` reports it |
+

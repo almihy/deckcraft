@@ -37,8 +37,13 @@
 //!     slide id in order. `opened: true` is a document the host has not heard of (the first frame, a file it sent):
 //!     everything in it is new. `deck` names the deck-level parts that changed: `size`, `theme`, `layouts`,
 //!     `masters`, `sections`, `notesMaster`, `handoutMaster`, `headerFooter`, `show`, `properties`, `tags`.
-//!   - `state`: `{ undo: { enabled, label }, redo: { enabled, label }, tool, zoom, fit, dirty }`, `label` the step
-//!     Undo or Redo would take, `zoom` screen points per slide point and `fit` whether it follows the canvas.
+//!   - `state`: `{ undo: { enabled, label }, redo: { enabled, label }, tool, zoom, fit, dirty, pane, formatTab, crop }`,
+//!     `label` the step Undo or Redo would take, `zoom` screen points per slide point and `fit` whether it follows the
+//!     canvas; `pane` the task pane shown or asked for (a context menu's Format Shape… too; a page drawing its own
+//!     panel puts it back with `view.pane {pane: null}`), `formatTab` the Format pane's tab, `crop` the picture in crop
+//!     mode.
+//! - `deckcraft:focus` (from the host): the canvas takes the keyboard, so shortcuts work without a click on the slide.
+//!   Framed, it also takes it when the page focuses the frame and nothing in it has focus.
 //!
 //!   With `data-host="page"` they are `CustomEvent`s on the canvas with these fields as `detail`, as the other messages.
 //!   The bridge's own messages go through `craft::web_host`; these are posted here, the same way, until that crate
