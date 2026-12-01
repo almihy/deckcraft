@@ -11,7 +11,7 @@ use crate::{Result, Session};
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "document.inspect", "Inspect Presentation", [], None, "{} → slides with titles, layouts, shape counts; selection; size; theme", has_doc, document),
-        cmd!(query "slide.inspect", "Inspect Slide", [], None, "{index?} → the slide's shapes with ids, kinds, boxes, text, fills, animations, transition, notes (text, and notesBody with its formatting), tags", has_doc, slide),
+        cmd!(query "slide.inspect", "Inspect Slide", [], None, "{index?} → the slide's shapes with ids, kinds, boxes, text (and `overflow`: points its words run past the box), fills, animations, transition, notes (text, and notesBody with its formatting), tags", has_doc, slide),
         cmd!(query "slide.actions", "Inspect Slide Actions", [], None, "{index?} → {index, slideId, actions: [{owner, event, type, target, hyperlink}]}; lists shape click/hover actions and text-run links/hover actions (including table cells) without executing them", has_doc, actions),
         cmd!(query "shape.inspect", "Inspect Shape", [], None, "{id} → full shape JSON plus its effective box, its tags as {name: value}, and for a picture `picture` {brightness, contrast, sharpness, saturation, grayscale, recolor, transparentColor, transparency, crop, artistic, style} or for a table `table` {style, headerRow, totalRow, bandedRows, firstColumn, lastColumn, bandedColumns}", has_doc, shape),
         cmd!(query "commands.list", "List Commands", [], None, "{filter?: substring} → [{id, label, params, enabled}]", always, commands),
@@ -78,6 +78,9 @@ pub fn shape_summary(ctx: Option<&Ctx>, sh: &Shape, depth: usize) -> Value {
             && !t.is_empty()
         {
             o.insert("text".into(), json!(t.text()));
+            if let Some(over) = ctx.and_then(|c| overflow(c, sh, t, x.w, x.h)) {
+                o.insert("overflow".into(), json!(round(over)));
+            }
         }
         if let Some(f) = fill {
             o.insert("fill".into(), f);
@@ -108,6 +111,22 @@ pub fn shape_summary(ctx: Option<&Ctx>, sh: &Shape, depth: usize) -> Value {
         }
     }
     v
+}
+
+/// How far a shape's words run past the bottom of its box as they are drawn (points), when they
+/// do by more than a point: a box that grows to its words never does, one that shrinks them may
+/// still run over at its smallest.
+fn overflow(ctx: &Ctx, sh: &Shape, body: &deckcraft_model::text::TextBody, w: f64, h: f64) -> Option<f64> {
+    let bp = resolve::body(ctx, sh);
+    if bp.autofit == Some(deckcraft_model::text::AutoFit::Shape) || !(w > 0.0 && h > 0.0) {
+        return None;
+    }
+    let rect = deckcraft_render::shape_geometry(sh, w, h).text_rect;
+    let opts = deckcraft_text::Opts { rect, fields: &deckcraft_text::NoFields, prompt_color: None, no_shrink: false };
+    let l = deckcraft_text::layout(ctx, sh, body, &opts);
+    let need = l.content_height + bp.inset_t.unwrap_or(3.6) + bp.inset_b.unwrap_or(3.6);
+    let over = need - rect.height();
+    (over.is_finite() && over > 1.0).then_some(over)
 }
 
 fn round(v: f64) -> f64 {
@@ -331,6 +350,27 @@ mod tests {
         assert_eq!(table_action["owner"]["tableRowIndex"], 0);
         assert_eq!(table_action["owner"]["tableCellIndex"], 0);
         assert_eq!(table_action["target"], "https://example.com/cell");
+    }
+
+    #[test]
+    fn slide_inspect_says_how_far_words_run_past_their_box() {
+        let mut s = Session::with_new();
+        let words = "A line of words that goes on. ".repeat(40);
+        let id = s.execute("shape.insert", &json!({"preset": "rect", "rect": [100.0, 100.0, 200.0, 40.0], "text": words})).unwrap()["id"].clone();
+        s.execute("format.autofit", &json!({"mode": "none"})).unwrap();
+        let find = |s: &mut Session| {
+            let v = s.execute("slide.inspect", &json!({})).unwrap();
+            v["shapes"].as_array().unwrap().iter().find(|x| x["id"] == id).cloned().unwrap()
+        };
+        let over = find(&mut s)["overflow"].as_f64().unwrap_or(0.0);
+        assert!(over > 100.0, "{over}");
+        // A box that grows to its words never runs over; nor does one with few words.
+        s.execute("format.autofit", &json!({"mode": "resize"})).unwrap();
+        assert!(find(&mut s).get("overflow").is_none());
+        let short =
+            s.execute("shape.insert", &json!({"preset": "rect", "rect": [400.0, 100.0, 200.0, 80.0], "text": "Short"})).unwrap()["id"].clone();
+        let v = s.execute("slide.inspect", &json!({})).unwrap();
+        assert!(v["shapes"].as_array().unwrap().iter().find(|x| x["id"] == short).unwrap().get("overflow").is_none());
     }
 
     #[test]
