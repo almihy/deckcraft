@@ -153,6 +153,15 @@ pub fn apply(sh: &mut Shape, id: &str) -> bool {
     true
 }
 
+/// The picture style `sh` wears, as `picture.style` names it: the one whose frame, outline and effects it has (a
+/// style is not stored, only what it applied).
+pub fn style_of(sh: &Shape) -> Option<&'static str> {
+    STYLES.iter().map(|(id, _)| *id).find(|id| {
+        let mut again = sh.clone();
+        apply(&mut again, id) && again.geom == sh.geom && again.line == sh.line && again.effects == sh.effects && again.xfrm == sh.xfrm
+    })
+}
+
 fn style(s: &mut Session, p: &Value) -> Result<Value> {
     let id = str_param(p, "style").ok_or_else(|| bad("picture.style", "missing `style`"))?.to_string();
     if id != "none" && look(&id).is_none() {

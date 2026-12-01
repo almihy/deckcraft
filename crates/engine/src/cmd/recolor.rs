@@ -108,6 +108,15 @@ pub fn apply(a: &mut PictureAdjust, preset: &str) -> bool {
     true
 }
 
+/// The Recolor preset `a` carries, as `picture.recolor` names it: `none` without one, `None` for a recolour no preset
+/// makes (a file's own duotone, for one).
+pub fn preset_of(a: &PictureAdjust) -> Option<String> {
+    presets().into_iter().map(|(id, _)| id).find(|id| {
+        let mut again = a.clone();
+        apply(&mut again, id) && again == *a
+    })
+}
+
 fn recolor(s: &mut Session, p: &Value) -> Result<Value> {
     let preset = str_param(p, "preset").ok_or_else(|| bad("picture.recolor", "missing `preset`"))?.to_string();
     if !presets().iter().any(|(id, _)| *id == preset) {

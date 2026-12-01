@@ -13,7 +13,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "document.inspect", "Inspect Presentation", [], None, "{} → slides with titles, layouts, shape counts; selection; size; theme", has_doc, document),
         cmd!(query "slide.inspect", "Inspect Slide", [], None, "{index?} → the slide's shapes with ids, kinds, boxes, text, fills, animations, transition, notes (text, and notesBody with its formatting), tags", has_doc, slide),
         cmd!(query "slide.actions", "Inspect Slide Actions", [], None, "{index?} → {index, slideId, actions: [{owner, event, type, target, hyperlink}]}; lists shape click/hover actions and text-run links/hover actions (including table cells) without executing them", has_doc, actions),
-        cmd!(query "shape.inspect", "Inspect Shape", [], None, "{id} → full shape JSON plus its effective box and its tags as {name: value}", has_doc, shape),
+        cmd!(query "shape.inspect", "Inspect Shape", [], None, "{id} → full shape JSON plus its effective box, its tags as {name: value}, and for a picture `picture` {brightness, contrast, sharpness, saturation, grayscale, recolor, transparentColor, transparency, crop, artistic, style} or for a table `table` {style, headerRow, totalRow, bandedRows, firstColumn, lastColumn, bandedColumns}", has_doc, shape),
         cmd!(query "commands.list", "List Commands", [], None, "{filter?: substring} → [{id, label, params, enabled}]", always, commands),
     ]
 }
@@ -211,7 +211,52 @@ fn shape(s: &mut Session, p: &Value) -> Result<Value> {
         id_param(p, "id", "shape.inspect")?.or_else(|| st.selection.shapes.first().copied()).ok_or_else(|| bad("shape.inspect", "missing `id`"))?;
     let sh = st.shape(id).ok_or_else(|| bad("shape.inspect", format!("no shape {id}")))?;
     let x = xfrm_of(&st.doc, &st.selection, sh);
-    Ok(json!({"shape": serde_json::to_value(sh).unwrap_or_default(), "box": x, "tags": super::tags::tags_value(&sh.tags)}))
+    let mut out = json!({"shape": serde_json::to_value(sh).unwrap_or_default(), "box": x, "tags": super::tags::tags_value(&sh.tags)});
+    if let Some(o) = out.as_object_mut() {
+        match &sh.kind {
+            ShapeKind::Picture { fill } => {
+                o.insert("picture".into(), picture_state(sh, fill));
+            }
+            ShapeKind::Table(t) => {
+                o.insert("table".into(), table_state(t));
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// A picture's corrections, colour, transparency, crop and style as Picture Format shows them, unset values
+/// filled in with what they mean (no change).
+fn picture_state(sh: &Shape, fill: &deckcraft_model::style::PictureFill) -> Value {
+    let a = &fill.adjust;
+    let [left, top, right, bottom] = fill.crop;
+    json!({
+        "brightness": a.brightness,
+        "contrast": a.contrast,
+        "sharpness": a.sharpen,
+        "saturation": a.saturation.unwrap_or(1.0),
+        "grayscale": a.grayscale,
+        "recolor": super::recolor::preset_of(a),
+        "transparentColor": a.clear_color.map(|c| format!("#{}", c.hex())),
+        "transparency": 1.0 - fill.alpha.unwrap_or(1.0).clamp(0.0, 1.0),
+        "crop": {"left": left, "top": top, "right": right, "bottom": bottom},
+        "artistic": fill.artistic.as_ref().map(|x| x.effect.clone()),
+        "style": super::picture_style::style_of(sh),
+    })
+}
+
+/// A table's style and Table Style Options, by the names `table.style` and `table.options` take.
+fn table_state(t: &deckcraft_model::Table) -> Value {
+    json!({
+        "style": t.style,
+        "headerRow": t.first_row,
+        "totalRow": t.last_row,
+        "bandedRows": t.band_row,
+        "firstColumn": t.first_col,
+        "lastColumn": t.last_col,
+        "bandedColumns": t.band_col,
+    })
 }
 
 fn commands(s: &mut Session, p: &Value) -> Result<Value> {
@@ -301,5 +346,45 @@ mod tests {
         for index in [json!(-1), json!("0"), json!(1.5)] {
             assert!(s.execute("slide.actions", &json!({"index": index})).is_err(), "{index}");
         }
+    }
+
+    /// 1×1 PNG.
+    const PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf,
+        0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60,
+        0x82,
+    ];
+
+    #[test]
+    fn shape_inspect_names_each_recolor_preset_and_picture_style_it_applied() {
+        let mut s = Session::with_new();
+        let data = super::super::base64_encode(PNG);
+        let id = s.execute("insert.picture", &json!({"data": data, "name": "a.png", "rect": [100.0, 100.0, 200.0, 150.0]})).unwrap()["id"].clone();
+        let picture = |s: &mut Session| s.execute("shape.inspect", &json!({"id": id})).unwrap()["picture"].clone();
+        let plain = picture(&mut s);
+        assert_eq!((plain["recolor"].clone(), plain["style"].clone(), plain["saturation"].clone()), (json!("none"), Value::Null, json!(1.0)));
+        s.execute("picture.adjust", &json!({"ids": [id], "brightness": 0.2, "transparency": 0.25})).unwrap();
+        for preset in super::super::recolor::presets().into_iter().map(|(id, _)| id) {
+            s.execute("picture.recolor", &json!({"ids": [id], "preset": preset})).unwrap();
+            assert_eq!(picture(&mut s)["recolor"], json!(preset));
+        }
+        for (style, _) in super::super::picture_style::STYLES {
+            s.execute("picture.style", &json!({"ids": [id], "style": style})).unwrap();
+            assert_eq!(picture(&mut s)["style"], json!(style));
+        }
+        let last = picture(&mut s);
+        assert!((last["transparency"].as_f64().unwrap() - 0.25).abs() < 1e-9, "{last}");
+    }
+
+    #[test]
+    fn shape_inspect_gives_a_tables_style_options_by_their_command_names() {
+        let mut s = Session::with_new();
+        let id = s.execute("insert.table", &json!({"rows": 3, "cols": 3})).unwrap()["id"].clone();
+        s.execute("table.options", &json!({"id": id, "headerRow": false, "bandedColumns": true})).unwrap();
+        s.execute("table.style", &json!({"id": id, "style": "light1-accent2"})).unwrap();
+        let table = s.execute("shape.inspect", &json!({"id": id})).unwrap()["table"].clone();
+        assert_eq!((table["headerRow"].clone(), table["bandedColumns"].clone()), (json!(false), json!(true)));
+        assert_eq!(table["style"], "light1-accent2");
     }
 }
