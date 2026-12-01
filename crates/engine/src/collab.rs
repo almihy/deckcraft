@@ -17,14 +17,21 @@
 //! - A dropped connection keeps the user editing: [`Session::collab_disconnect`], then
 //!   [`Session::collab_reconnect`] queues the hello that resumes, and the edits made meanwhile go
 //!   out after the welcome.
+//! - Presence ([`Session::collab_presence`]): the slide shown, the selected shapes and the text
+//!   caret, with the pointer and the part of the slide in view the host reports
+//!   ([`Session::collab_set_pointer`], [`Session::collab_set_view`]); others' arrive beside the
+//!   batches ([`Live::presence`], applied at once, even mid-gesture). `collab.follow` goes to
+//!   someone's slide as they move ([`Session::collab_follow_view`] is the view a host shows); going
+//!   to another slide yourself stops it. After FigCraft's `engine::live` presence (MIT OR
+//!   Apache-2.0).
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-pub use deckcraft_collab::{ClientMsg, Hello, Person, ServerMsg};
+pub use deckcraft_collab::{ClientMsg, EditingText, Hello, Person, Presence, ServerMsg};
 
 use deckcraft_collab::{Client, MediaBytes, Notice, Obj, Owner, Recompute, media, message};
-use deckcraft_model::{Presentation, Shape, ShapeKind, Xfrm};
+use deckcraft_model::{Presentation, Shape, ShapeKind, SlideId, Xfrm};
 use serde_json::{Value, json};
 
 use crate::{DocState, Result, Selection, Session, clamp_selection};
@@ -57,6 +64,17 @@ pub struct Live {
     pub media: MediaBytes,
     /// Who is in the session (the server's last word on it).
     pub people: Vec<Person>,
+    /// Where the others are (their latest presence), by client id: people in the session only.
+    pub presence: BTreeMap<u32, Presence>,
+    /// The pointer over the slide shown, in slide coordinates (the host reports it).
+    pointer: Option<(f64, f64)>,
+    /// The part of the slide in view, `(x, y, width, height)` (the host reports it).
+    view: Option<(f64, f64, f64, f64)>,
+    /// Following someone: their client id, and the slide this session last went to for them.
+    follow: Option<(u32, Option<SlideId>)>,
+    /// Media whose bytes arrived during a gesture: the slides showing them are drawn again once
+    /// it ends.
+    redraw: Vec<u32>,
 }
 
 /// The engine's derived data, recomputed over what a batch touched: the box of every group
@@ -265,6 +283,11 @@ impl Session {
             notices: vec![],
             media,
             people: vec![],
+            presence: BTreeMap::new(),
+            pointer: None,
+            view: None,
+            follow: None,
+            redraw: vec![],
         }));
         Ok(())
     }
@@ -287,7 +310,19 @@ impl Session {
     pub fn collab_receive_msg(&mut self, msg: ServerMsg) {
         if let Some(live) = self.collab.as_deref_mut() {
             match msg {
-                ServerMsg::People { people } => live.people = people,
+                ServerMsg::People { people } => {
+                    live.presence.retain(|id, _| people.iter().any(|p| p.id == *id));
+                    if live.follow.is_some_and(|(id, _)| !people.iter().any(|p| p.id == id)) {
+                        live.follow = None;
+                    }
+                    live.people = people;
+                }
+                // Presence isn't the document's: it applies at once, gesture or not.
+                ServerMsg::Presence { client_id, presence } => {
+                    if live.client.as_ref().is_none_or(|c| c.id() != client_id) {
+                        live.presence.insert(client_id, presence.clean());
+                    }
+                }
                 msg => live.inbox.push_back(msg),
             }
         }
@@ -330,9 +365,135 @@ impl Session {
             while let Some(msg) = self.collab.as_deref_mut().and_then(|l| l.inbox.pop_front()) {
                 self.collab_apply(msg);
             }
+            self.collab_redraw();
             self.collab_capture();
+            self.collab_follow_step();
         }
         self.collab.as_deref_mut().map(|l| std::mem::take(&mut l.outbox)).unwrap_or_default()
+    }
+
+    /// Draw again the slides showing pictures whose bytes arrived during a gesture.
+    fn collab_redraw(&mut self) {
+        let Some((live, st)) = self.live_doc() else { return };
+        if live.redraw.is_empty() {
+            return;
+        }
+        let ids = std::mem::take(&mut live.redraw);
+        let Some(c) = live.client.as_ref() else { return };
+        let view = with_new_holders(c.document(), &ids);
+        set_view(st, view);
+    }
+
+    /// The pointer is over the slide shown at `at` (slide coordinates), or not over it.
+    pub fn collab_set_pointer(&mut self, at: Option<(f64, f64)>) {
+        if let Some(live) = self.collab.as_deref_mut() {
+            live.pointer = at;
+        }
+    }
+
+    /// The part of the slide shown that is in view, `(x, y, width, height)` in slide coordinates.
+    pub fn collab_set_view(&mut self, view: Option<(f64, f64, f64, f64)>) {
+        if let Some(live) = self.collab.as_deref_mut() {
+            live.view = view;
+        }
+    }
+
+    /// Where this participant is, for the others: `None` before the welcome. With another
+    /// document in front, or off the slides (a master, the sorter), only that it is in the session.
+    pub fn collab_presence(&self) -> Option<Presence> {
+        let live = self.collab.as_deref()?;
+        live.client.as_ref()?;
+        let st = self.active().filter(|d| d.uid == live.uid);
+        let Some(st) = st.filter(|st| st.selection.target == crate::Target::Slides) else { return Some(Presence::default()) };
+        let Some(slide) = st.doc.slides.get(st.selection.slide) else { return Some(Presence::default()) };
+        let n = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
+        let text = st.selection.text.as_ref().filter(|t| !t.notes).map(|t| EditingText {
+            shape: t.shape.0,
+            cell: t.cell.map(|(r, c)| (n(r), n(c))),
+            anchor: (n(t.anchor.0), n(t.anchor.1)),
+            caret: (n(t.caret.0), n(t.caret.1)),
+        });
+        Some(
+            Presence {
+                slide: Some(slide.id.0),
+                pointer: live.pointer,
+                selection: st.selection.shapes.iter().map(|s| s.0).collect(),
+                view: live.view,
+                text,
+            }
+            .clean(),
+        )
+    }
+
+    /// Follow person `who` (their client id; `None`: stop): this session goes to their slide as
+    /// they move, and [`collab_follow_view`](Self::collab_follow_view) gives their view.
+    pub fn collab_follow(&mut self, who: Option<u32>) -> std::result::Result<(), String> {
+        let live = self.collab.as_deref_mut().ok_or("not in a live session")?;
+        match who {
+            None => live.follow = None,
+            Some(id) if live.client.as_ref().is_some_and(|c| c.id() == id) => return Err("that's you".into()),
+            Some(id) if !live.people.iter().any(|p| p.id == id) => return Err(format!("nobody with id {id} is in the session")),
+            Some(id) => live.follow = Some((id, None)),
+        }
+        self.collab_follow_step();
+        Ok(())
+    }
+
+    /// Whether the session's presentation is in front, on its slides (others' presence lines up
+    /// with the canvas: same slide ids, same shape ids).
+    pub fn collab_in_front(&self) -> bool {
+        let Some(live) = self.collab.as_deref() else { return false };
+        live.client.is_some() && self.active().is_some_and(|d| d.uid == live.uid && d.selection.target == crate::Target::Slides)
+    }
+
+    /// Whom this session follows.
+    pub fn collab_following(&self) -> Option<u32> {
+        self.collab.as_deref()?.follow.map(|(id, _)| id)
+    }
+
+    /// The part of the slide shown that the person followed sees, when they are on it.
+    pub fn collab_follow_view(&self) -> Option<(f64, f64, f64, f64)> {
+        let live = self.collab.as_deref()?;
+        let (id, _) = live.follow?;
+        let p = live.presence.get(&id)?;
+        let st = self.active().filter(|d| d.uid == live.uid)?;
+        let shown = st.doc.slides.get(st.selection.slide)?.id.0;
+        if p.slide != Some(shown) {
+            return None;
+        }
+        p.view
+    }
+
+    /// Go to the followed person's slide; a slide this session left by itself stops following.
+    fn collab_follow_step(&mut self) {
+        let Some(live) = self.collab.as_deref() else { return };
+        let Some((id, went)) = live.follow else { return };
+        let uid = live.uid;
+        let target = live.presence.get(&id).and_then(|p| p.slide).map(SlideId);
+        let Some(st) = self.active().filter(|d| d.uid == uid) else { return };
+        let shown = st.doc.slides.get(st.selection.slide).map(|s| s.id);
+        if went.is_some() && shown != went && st.selection.target == crate::Target::Slides {
+            if let Some(l) = self.collab.as_deref_mut() {
+                l.follow = None;
+            }
+            return;
+        }
+        let Some(target) = target else { return };
+        let Some(i) = st.doc.slide_index(target) else { return };
+        if shown != Some(target) || st.selection.target != crate::Target::Slides {
+            let _ = self.select(|doc, sel| {
+                sel.slide = i;
+                sel.slides = doc.slides.get(i).map(|x| vec![x.id]).unwrap_or_default();
+                sel.shapes.clear();
+                sel.text = None;
+                sel.cells = None;
+                sel.range_anchor = None;
+                sel.target = crate::Target::Slides;
+            });
+        }
+        if let Some(l) = self.collab.as_deref_mut() {
+            l.follow = Some((id, Some(target)));
+        }
     }
 
     /// [`Session::collab_sync_msgs`] in the JSON form.
@@ -402,10 +563,12 @@ impl Session {
             Ok(true) => {
                 let ids: Vec<u32> =
                     client.document().media.iter().filter(|m| client.view().media_hash(m.id.0).as_deref() == Some(hash)).map(|m| m.id.0).collect();
-                let view = with_new_holders(client.document(), &ids);
-                // Edits under way keep their document; the next sync shows the view.
+                // Edits under way keep their document; the slides are drawn again when they end.
                 if st.interaction.is_none() && st.composition.is_none() {
+                    let view = with_new_holders(client.document(), &ids);
                     set_view(st, view);
+                } else {
+                    live.redraw.extend(ids);
                 }
                 true
             }
@@ -534,6 +697,8 @@ impl Session {
             "snapshotUndo": live.snapshot_undo,
             "missingMedia": c.map(|c| c.missing_media().len()),
             "people": live.people,
+            "presence": live.presence,
+            "following": live.follow.map(|(id, _)| id),
         })
     }
 }

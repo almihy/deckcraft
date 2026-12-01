@@ -37,6 +37,8 @@ struct Net {
     refused: usize,
     /// Follow-up batches (derived data repaired) sent.
     followups: usize,
+    /// The presence each person last sent (a host's link sends it when it changes).
+    presence: Vec<Option<deckcraft_collab::Presence>>,
 }
 
 impl Net {
@@ -58,6 +60,7 @@ impl Net {
             max_delay,
             refused: 0,
             followups: 0,
+            presence: vec![],
         };
         for _ in 0..people {
             n.join(snapshot_undo);
@@ -77,6 +80,7 @@ impl Net {
         self.joined.push(false);
         self.up.push(VecDeque::new());
         self.down.push(VecDeque::new());
+        self.presence.push(None);
         let i = self.peers.len() - 1;
         self.pump(i);
         i
@@ -90,9 +94,14 @@ impl Net {
     /// Person `i`'s session sends what it has.
     fn pump(&mut self, i: usize) {
         // A host syncs every frame, connected or not (offline, edits queue in the client).
-        let out = self.peers[i].collab_sync_bytes();
+        let mut out = self.peers[i].collab_sync_bytes();
         if !self.online[i] {
             return;
+        }
+        let here = self.peers[i].collab_presence();
+        if self.joined[i] && here.is_some() && here != self.presence[i] {
+            self.presence[i] = here.clone();
+            out.extend(here.and_then(|p| message::encode(&ClientMsg::Presence(p)).ok()));
         }
         for m in out {
             let t = self.due(self.up[i].back().map(|x| x.0));
@@ -136,9 +145,11 @@ impl Net {
             }
             let out = match msg {
                 ClientMsg::Hello(h) => {
-                    let (id, out) = self.server.join(h).unwrap();
+                    let (id, mut out) = self.server.join(h).unwrap();
                     self.ids[i] = Some(id);
                     self.joined[i] = true;
+                    // Who is in, as the session server's host says after a join.
+                    out.push(Outgoing::All(deckcraft_collab::ServerMsg::People { people: self.server.people() }));
                     out
                 }
                 m => self.server.receive(self.ids[i].unwrap(), m),
@@ -176,6 +187,8 @@ impl Net {
         self.peers[i].collab_disconnect();
         if let Some(id) = self.ids[i] {
             self.server.leave(id);
+            let people = self.server.people();
+            self.route(vec![Outgoing::All(deckcraft_collab::ServerMsg::People { people })]);
         }
     }
 
@@ -789,5 +802,88 @@ fn a_picture_inserted_by_one_appears_for_the_other_once_its_bytes_arrive() {
     // Bytes arriving are no edit: nothing goes out, and both still agree.
     assert!(n.peers[1].collab_sync_bytes().is_empty());
     n.settle();
+    n.agree();
+}
+
+#[test]
+fn each_sees_where_the_other_is_slide_selection_pointer_and_text_caret() {
+    let mut n = Net::new(2, false);
+    let a_id = n.ids[0].unwrap();
+    let id = id_of(&n.run(0, "shape.insert", json!({"preset": "rect", "rect": [40, 40, 200, 100]})));
+    n.peers[0].collab_set_pointer(Some((120.0, 90.0)));
+    n.peers[0].collab_set_view(Some((0.0, 0.0, 480.0, 270.0)));
+    n.run(0, "text.edit", json!({"id": id}));
+    n.run(0, "text.insert", json!({"text": "Hello"}));
+    n.settle();
+    let seen = |n: &Net| n.peers[1].collab().unwrap().presence.get(&a_id).cloned().unwrap();
+    let p = seen(&n);
+    assert_eq!(p.slide, Some(n.doc(0).slides[0].id.0));
+    assert_eq!(p.selection, vec![id]);
+    assert_eq!(p.pointer, Some((120.0, 90.0)));
+    let t = p.text.expect("typing shows a caret");
+    assert_eq!((t.shape, t.caret), (id, (0, 5)));
+    // Colours come with the people; A leaving takes its presence away.
+    let people = &n.peers[1].collab().unwrap().people;
+    assert!(people.iter().all(|p| deckcraft_collab::PEOPLE.contains(&p.color.as_str())));
+    assert!(people[0].color != people[1].color);
+    n.disconnect(0);
+    n.settle();
+    assert!(n.peers[1].collab().unwrap().presence.is_empty());
+}
+
+#[test]
+fn following_goes_to_their_slide_and_view_until_you_move_yourself() {
+    let mut n = Net::new(2, false);
+    n.run(0, "slide.new", json!({}));
+    n.run(0, "slide.new", json!({}));
+    n.settle();
+    let a_id = n.ids[0].unwrap();
+    n.peers[0].collab_set_view(Some((100.0, 50.0, 200.0, 120.0)));
+    n.run(0, "slide.go", json!({"index": 2}));
+    n.settle();
+    let r = n.run(1, "collab.follow", json!({"client": a_id}));
+    assert_eq!(r["following"], json!(a_id));
+    n.settle();
+    let at = |n: &Net, who: usize| n.peers[who].doc().unwrap().selection.slide;
+    assert_eq!(at(&n, 1), 2, "B went to A's slide");
+    assert_eq!(n.peers[1].collab_follow_view(), Some((100.0, 50.0, 200.0, 120.0)));
+    // A moves on: B goes along.
+    n.run(0, "slide.go", json!({"index": 1}));
+    n.settle();
+    assert_eq!(at(&n, 1), 1);
+    // B goes elsewhere itself: no longer following.
+    n.run(1, "slide.go", json!({"index": 0}));
+    n.settle();
+    assert_eq!(n.peers[1].collab_following(), None);
+    n.run(0, "slide.go", json!({"index": 2}));
+    n.settle();
+    assert_eq!(at(&n, 1), 0, "B stays where it went");
+    assert!(n.peers[1].execute("collab.follow", &json!({"client": n.ids[1].unwrap()})).is_err(), "not yourself");
+}
+
+#[test]
+fn a_picture_arriving_during_a_gesture_is_drawn_once_the_gesture_ends() {
+    let mut n = Net::new(2, false);
+    let mut png = vec![];
+    let img = image::RgbaImage::from_fn(8, 8, |x, y| image::Rgba([x as u8 * 30, y as u8 * 30, 9, 255]));
+    image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    n.run(0, "insert.picture", json!({"data": crate::cmd::base64_encode(&png), "name": "p.png"}));
+    let h = deckcraft_collab::media::hash(&png);
+    n.settle();
+    // B is in the middle of a gesture that changes nothing (a drag about to be let go where it
+    // began), and the bytes arrive meanwhile.
+    let begin = |s: &mut Session| {
+        let st = s.active_mut().unwrap();
+        st.interaction = Some(crate::Interaction { label: "Move".into(), doc: st.doc.clone(), selection: st.selection.clone(), vertex_kind: None });
+    };
+    begin(&mut n.peers[1]);
+    let slide = n.doc(1).slides[0].clone();
+    assert!(n.peers[1].collab_media_arrived(&h, Arc::new(png.clone())));
+    n.settle();
+    assert!(Arc::ptr_eq(&slide, &n.doc(1).slides[0]), "nothing changes under the gesture");
+    n.peers[1].active_mut().unwrap().interaction = None;
+    n.settle();
+    assert!(!Arc::ptr_eq(&slide, &n.doc(1).slides[0]), "the slide showing it is drawn again");
+    assert!(n.doc(1).media.iter().all(|m| !m.data.is_empty()));
     n.agree();
 }
