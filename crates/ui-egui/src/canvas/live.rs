@@ -19,10 +19,12 @@ use crate::SlideApp;
 /// Most outlines drawn for one person.
 const MAX_OUTLINES: usize = 64;
 
-/// The view last shown for someone followed, so it is applied once per change.
+/// The view last shown for someone followed, so it is applied once per change, and this
+/// person's presence as last handed to the session.
 #[derive(Default)]
 pub(crate) struct Follow {
     applied: Option<(u32, (f64, f64, f64, f64))>,
+    seen: Option<deckcraft_engine::collab::Presence>,
 }
 
 /// `#RRGGBB` as a colour (anything else: a neutral blue).
@@ -78,6 +80,13 @@ pub(crate) fn track(app: &mut SlideApp, ui: &egui::Ui, space: &CanvasSpace) {
     let (a, b) = (view.to_doc(view.rect.min), view.to_doc(view.rect.max));
     let shown = (a.x.min(b.x), a.y.min(b.y), (b.x - a.x).abs(), (b.y - a.y).abs());
     app.session.collab_set_view((shown.2 > 0.0 && shown.3 > 0.0).then_some(shown));
+    // The link sends presence before this pass: one more frame takes a change out now rather
+    // than whenever something else wakes the app.
+    let here = app.session.collab_presence();
+    if here != app.follow.seen {
+        app.follow.seen = here;
+        ui.ctx().request_repaint();
+    }
 }
 
 /// Show the followed person's view: their slide is the engine's to go to; this fits the part they
