@@ -123,7 +123,7 @@ impl Bridge {
 
     /// After each frame: tell the host what changed in the selection, the document and the editor's state.
     pub fn report_events(&self, app: &SlideApp) {
-        let view = View { zoom: app.canvas_scale(), fit: app.ui.zoom.is_none() };
+        let view = View { zoom: app.canvas_scale(), fit: app.ui.zoom.is_none(), pane: app.ui.pane.clone(), format_tab: app.ui.format_tab.clone() };
         let events = self.watch.borrow_mut().poll(&app.session, &view);
         for (kind, fields) in events {
             if let Err(error) = self.post_event(kind, &fields) {

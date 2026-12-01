@@ -21,6 +21,10 @@ pub struct View {
     pub zoom: f32,
     /// Whether the zoom follows the canvas (fit) rather than a chosen percentage.
     pub fit: bool,
+    /// The task pane the program shows or was asked for (`format`, `animation`, `background`, …), and the Format
+    /// pane's tab.
+    pub pane: Option<String>,
+    pub format_tab: String,
 }
 
 /// The last reported selection, document and state.
@@ -141,7 +145,7 @@ fn deck_changes(before: &Presentation, after: &Presentation) -> Vec<&'static str
     parts
 }
 
-/// Undo and redo, the tool, the zoom and unsaved changes.
+/// Undo and redo, the tool, the zoom, unsaved changes, the task pane and crop mode.
 fn state(session: &Session, view: &View) -> Value {
     let active = session.active();
     let step = |id: &str, label: Option<&str>| {
@@ -157,6 +161,9 @@ fn state(session: &Session, view: &View) -> Value {
         "zoom": (f64::from(view.zoom) * 1000.0).round() / 1000.0,
         "fit": view.fit,
         "dirty": session.documents().iter().any(|d| d.is_dirty()),
+        "pane": view.pane,
+        "formatTab": view.format_tab,
+        "crop": active.and_then(|d| session.tool.cropping(d)),
     })
 }
 
@@ -165,7 +172,7 @@ mod tests {
     use super::*;
 
     fn view() -> View {
-        View { zoom: 0.5, fit: true }
+        View { zoom: 0.5, fit: true, pane: None, format_tab: String::new() }
     }
 
     fn kinds(events: &[(&'static str, Value)]) -> Vec<&'static str> {
@@ -228,8 +235,22 @@ mod tests {
         let s = Session::with_new();
         let mut watch = Watch::default();
         watch.poll(&s, &view());
-        let zoomed = watch.poll(&s, &View { zoom: 0.75, fit: false });
+        let zoomed = watch.poll(&s, &View { zoom: 0.75, fit: false, ..view() });
         assert_eq!(kinds(&zoomed), [STATE]);
         assert_eq!(zoomed[0].1["fit"], false);
+    }
+
+    #[test]
+    fn a_pane_request_is_part_of_the_state_until_the_page_puts_it_back() {
+        let mut s = Session::with_new();
+        s.execute("slide.new", &json!({"layout": "blank"})).expect("slide");
+        let mut watch = Watch::default();
+        watch.poll(&s, &view());
+        let asked = watch.poll(&s, &View { pane: Some("format".into()), format_tab: "shape".into(), ..view() });
+        assert_eq!(kinds(&asked), [STATE]);
+        assert_eq!((asked[0].1["pane"].clone(), asked[0].1["formatTab"].clone()), (json!("format"), json!("shape")));
+        // The page puts the request back (`view.pane {pane: null}`), so asking again is heard again.
+        assert_eq!(watch.poll(&s, &view())[0].1["pane"], Value::Null);
+        assert_eq!(watch.poll(&s, &View { pane: Some("format".into()), ..view() })[0].1["pane"], "format");
     }
 }
