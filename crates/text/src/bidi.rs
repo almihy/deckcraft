@@ -34,6 +34,10 @@ pub(crate) fn is_rtl_lang(lang: &str) -> bool {
     matches!(primary.as_str(), "ar" | "he" | "iw" | "fa" | "ur" | "yi" | "ji" | "ps" | "sd" | "ug" | "dv" | "syr" | "ckb" | "arc")
 }
 
+/// U+060C ARABIC COMMA: bidi class CS, so UAX #9 leaves it neutral (not strong), but it is
+/// Arabic punctuation and never starts a left-to-right phrase.
+const ARABIC_COMMA: char = '\u{060C}';
+
 /// How a character resolves before levels are assigned.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Dir {
@@ -69,9 +73,12 @@ pub(crate) fn levels_lang(text: &str, chars: &[char], rtl: bool, rtl_lang: &[boo
     let cls = resolve_nsm(classes, rtl);
     let mut dir = initial_dirs(&cls, rtl_lang);
     join_numbers_in_rtl_runs(&mut dir, &cls, rtl_lang);
-    // Punctuation in left-to-right runs is left to right.
+    // Punctuation in left-to-right runs is left to right, except the Arabic comma: it belongs to
+    // Arabic text whatever the run's language says (decks written without `lang` have none), and
+    // is left open here to go with the text before it, like a space, so it doesn't split a
+    // right-to-left phrase in two.
     for (i, d) in dir.iter_mut().enumerate() {
-        if !in_rtl_lang(rtl_lang, i) && *d == Dir::Open && !matches!(cls.get(i), Some(WS | S)) {
+        if !in_rtl_lang(rtl_lang, i) && *d == Dir::Open && !matches!(cls.get(i), Some(WS | S)) && chars.get(i) != Some(&ARABIC_COMMA) {
             *d = Dir::L;
         }
     }
@@ -354,6 +361,29 @@ mod tests {
         let chars: Vec<char> = "plain, text".chars().collect();
         assert_eq!(levels_lang("plain, text", &chars, false, &[false; 11]), vec![0; 11]);
         assert!(is_rtl_lang("he-IL") && is_rtl_lang("ar") && is_rtl_lang("FA-ir") && !is_rtl_lang("en-US") && !is_rtl_lang(""));
+    }
+
+    #[test]
+    fn arabic_comma_keeps_the_phrase_whole_in_every_kind_of_run() {
+        // "One planet, one ocean": the first phrase is on the right, the comma at its left, then
+        // the second phrase: the visual line is the logical one reversed, whatever language the
+        // run says (none, English, Arabic) and whichever way the paragraph runs.
+        let s = "كوكب واحد، محيط واحد";
+        let reversed: String = s.chars().rev().collect();
+        for rtl in [false, true] {
+            for rtl_lang in [false, true] {
+                assert_eq!(vis_lang(s, rtl, rtl_lang), reversed, "rtl={rtl} rtl_lang={rtl_lang}");
+            }
+        }
+        // Arabic words, comma and space all at the right-to-left level in a left-to-right paragraph.
+        let chars: Vec<char> = s.chars().collect();
+        assert_eq!(levels_lang(s, &chars, false, &vec![false; chars.len()]), vec![1; chars.len()]);
+        // The comma goes with the text before it: after Latin it stays left to right.
+        assert_eq!(vis_lang("ab\u{060C} cd", false, false), "ab\u{060C} cd");
+        // Latin text after an Arabic comma keeps its own direction.
+        assert_eq!(vis_lang("كلمة\u{060C} word", false, false), " \u{060C}ةملكword");
+        // A Latin comma still splits phrases in a left-to-right run, as in PowerPoint.
+        assert_eq!(vis_lang("אב, גד", false, false), "בא, דג");
     }
 
     #[test]
