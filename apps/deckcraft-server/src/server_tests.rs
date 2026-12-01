@@ -1,13 +1,15 @@
 //! The server end to end in one process: people signed in by token over real sockets (the
 //! native client), a picture travelling by hash through the server's media endpoint, roles,
-//! versions saved on the last leave with who edited, and a crash (the hub dropped without
-//! stopping) losing nothing: the journal brings the session back and people resume into it.
+//! versions saved on the last leave with who edited, a crash (the hub dropped without stopping)
+//! losing nothing: the journal brings the session back and people resume into it; someone away
+//! after the deck unloaded comes back into the same session, unless the file changed outside;
+//! media only for the deck that has them; decks read off the hub thread; presence passed on.
 
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::mpsc::{Receiver, channel, sync_channel};
 use std::time::{Duration, Instant};
 
-use deckcraft_collab::message::{self, ClientMsg, Hello, ServerMsg};
+use deckcraft_collab::message::{self, ClientMsg, Hello, Presence, ServerMsg};
 use deckcraft_collab::{Client, MediaBytes, NoRecompute, Presentation};
 use deckcraft_collab_net::{Config as NetConfig, DirStore, HttpStore, MediaStore, NativeLink, Peer, State};
 use deckcraft_model::{Shape, ShapeId, Xfrm};
@@ -35,6 +37,7 @@ fn config(data: &std::path::Path) -> Config {
         serve_media: true,
         save_every: Duration::from_secs(300),
         linger: Duration::from_secs(120),
+        keep: Duration::from_secs(30 * 86_400),
         allow_origin: "*".into(),
         limits: Limits::default(),
     }
@@ -357,4 +360,175 @@ fn http_storage_loads_and_posts_versions_as_multipart() {
     assert!(post.contains("multipart/form-data; boundary="));
     assert!(post.contains("name=\"editors\"") && post.contains(r#"[{"id":"u1","name":"Ada"}]"#));
     assert!(post.contains("name=\"file\"; filename=\"d1.deckcraft\"") && post.contains("deck bytes"));
+}
+
+fn claims_for(deck: &str, sub: &str) -> Claims {
+    Claims { deck: deck.into(), sub: sub.into(), name: sub.into(), role: "edit".into(), exp: token::now_secs() + 600 }
+}
+
+/// Join `deck` as `sub` on connection `conn`, with the client the welcome makes.
+fn joined(hub: &mut Hub, conn: u64, deck: &str, sub: &str) -> (Line, Client) {
+    let line = Line::join(hub, conn, Hello::new("", ""), claims_for(deck, sub));
+    let welcome = line.messages().into_iter().find(|m| matches!(m, ServerMsg::Welcome { .. })).unwrap();
+    (line, Client::join(welcome).unwrap())
+}
+
+/// Send `msgs` from `client` on `line` and hand it what comes back, until quiet.
+fn exchange(hub: &mut Hub, line: &Line, client: &mut Client, msgs: Vec<ClientMsg>) {
+    let mut msgs = msgs;
+    loop {
+        for m in line.messages() {
+            msgs.extend(client.receive(m, &NoRecompute).unwrap());
+        }
+        if msgs.is_empty() {
+            return;
+        }
+        for msg in std::mem::take(&mut msgs) {
+            hub.handle(HubIn::Msg { conn: line.conn, msg });
+        }
+    }
+}
+
+fn add_rect(client: &mut Client, x: f64) -> (ShapeId, Option<ClientMsg>) {
+    let mut d = (**client.document()).clone();
+    let id = rect(&mut d, x);
+    (id, client.edit(&Arc::new(d)).unwrap())
+}
+
+#[test]
+fn someone_offline_after_the_deck_unloaded_comes_back_into_the_same_session_and_their_edits_go_in() {
+    let data = dir("away");
+    let mut cfg = config(&data);
+    cfg.linger = Duration::ZERO;
+    let mut hub = Hub::new(cfg.clone());
+    let (_la, mut a) = joined(&mut hub, 1, "deck-3", "p-a");
+    let (lb, mut b) = joined(&mut hub, 2, "deck-3", "p-b");
+    // A loses its connection and edits on.
+    hub.handle(HubIn::Left { conn: 1 });
+    a.disconnect();
+    let (mine, msg) = add_rect(&mut a, 5.0);
+    assert!(msg.is_none(), "queued while offline");
+    // B edits and leaves: nobody is in, the deck is saved and unloaded; even the server restarts.
+    let (theirs, msg) = add_rect(&mut b, 60.0);
+    exchange(&mut hub, &lb, &mut b, msg.into_iter().collect());
+    hub.handle(HubIn::Left { conn: 2 });
+    hub.housekeeping(Instant::now() + Duration::from_secs(1));
+    assert!(hub.open_decks().is_empty(), "unloaded");
+    drop(hub);
+    let mut hub = Hub::new(cfg);
+    assert!(hub.open_decks().is_empty(), "nothing unsaved to restore at start");
+    // A comes back: the same session; its edit goes in after B's.
+    let ClientMsg::Hello(hello) = a.reconnect(Hello::new("", "")) else { panic!("not a hello") };
+    let la = Line::join(&mut hub, 3, hello, claims_for("deck-3", "p-a"));
+    exchange(&mut hub, &la, &mut a, vec![]);
+    assert!(a.take_notices().is_empty(), "nothing lost");
+    assert_eq!(a.pending(), 0);
+    let shapes = &a.document().slides[0];
+    assert!(shapes.shape(mine).is_some() && shapes.shape(theirs).is_some());
+}
+
+#[test]
+fn a_file_changed_outside_while_the_deck_was_unloaded_starts_a_new_session() {
+    let data = dir("outside");
+    let mut cfg = config(&data);
+    cfg.linger = Duration::ZERO;
+    let mut hub = Hub::new(cfg.clone());
+    let (la, mut a) = joined(&mut hub, 1, "deck-4", "p-a");
+    let (_, msg) = add_rect(&mut a, 5.0);
+    exchange(&mut hub, &la, &mut a, msg.into_iter().collect());
+    hub.handle(HubIn::Left { conn: 1 });
+    hub.housekeeping(Instant::now() + Duration::from_secs(1));
+    a.disconnect();
+    // Someone else writes the deck in storage: three shapes, none of A's.
+    let mut other = Presentation::default();
+    for x in [0.0, 30.0, 60.0] {
+        rect(&mut other, x);
+    }
+    cfg.storage.save_version("deck-4", &deckcraft_format::save(&other).unwrap(), &[]).unwrap();
+    let ClientMsg::Hello(hello) = a.reconnect(Hello::new("", "")) else { panic!("not a hello") };
+    let line = Line::join(&mut hub, 2, hello, claims_for("deck-4", "p-a"));
+    exchange(&mut hub, &line, &mut a, vec![]);
+    assert_eq!(a.document().slides[0].shapes.len(), other.slides[0].shapes.len(), "the file as it is now");
+}
+
+#[test]
+fn media_go_only_to_the_deck_that_has_them_and_a_batch_needs_its_pictures_uploaded_for_its_deck() {
+    let data = dir("media");
+    let cfg = config(&data);
+    let mut hub = Hub::new(cfg.clone());
+    let png: Vec<u8> = (0..5000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let h = deckcraft_collab::media::hash(&png);
+    let ask = |hub: &mut Hub, deck: &str, put: bool| {
+        let (tx, rx) = channel();
+        hub.handle(HubIn::Media { deck: deck.into(), hash: h.clone(), put, reply: tx });
+        rx.recv().unwrap()
+    };
+    // X's person uploads the picture for X.
+    let (_lx, _x) = joined(&mut hub, 1, "deck-x", "p-x");
+    cfg.media.put(&h, &png).unwrap();
+    ask(&mut hub, "deck-x", true).unwrap();
+    assert!(ask(&mut hub, "deck-x", false).is_ok());
+    // Y's person knows the hash: they may not fetch it, nor use it in Y without uploading it.
+    let (ly, mut y) = joined(&mut hub, 2, "deck-y", "p-y");
+    assert!(ask(&mut hub, "deck-y", false).is_err());
+    let picture = |c: &mut Client| {
+        let mut d = (**c.document()).clone();
+        d.add_media("p.png", "image/png", png.clone());
+        c.edit(&Arc::new(d)).unwrap().unwrap()
+    };
+    let seq = y.seq();
+    let msg = picture(&mut y);
+    exchange(&mut hub, &ly, &mut y, vec![msg]);
+    assert!(y.take_notices().iter().any(|n| n.message().contains("media store")), "refused");
+    assert_eq!((y.seq(), y.document().media.len()), (seq, 0));
+    // Uploaded for Y: it goes in, and Y's people may fetch it.
+    ask(&mut hub, "deck-y", true).unwrap();
+    let msg = picture(&mut y);
+    exchange(&mut hub, &ly, &mut y, vec![msg]);
+    assert_eq!(y.document().media.len(), 1);
+    assert!(ask(&mut hub, "deck-y", false).is_ok());
+    // An unloaded deck answers nothing.
+    assert!(ask(&mut hub, "deck-z", false).is_err());
+}
+
+#[test]
+fn a_deck_is_read_off_the_hub_thread_and_people_join_once_it_is_in() {
+    let data = dir("loader");
+    let (tx, rx) = channel();
+    let mut hub = Hub::new(config(&data)).with_loader(tx);
+    let a = Line::join(&mut hub, 1, Hello::new("", ""), claims_for("deck-5", "p-a"));
+    let b = Line::join(&mut hub, 2, Hello::new("", ""), claims_for("deck-5", "p-b"));
+    assert!(a.messages().is_empty() && b.messages().is_empty(), "nobody is welcomed before the deck is read");
+    assert!(hub.open_decks().is_empty());
+    let loaded = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert!(matches!(loaded, HubIn::Loaded(_)));
+    hub.handle(loaded);
+    for l in [&a, &b] {
+        assert!(l.messages().iter().any(|m| matches!(m, ServerMsg::Welcome { .. })));
+    }
+    assert_eq!(hub.open_decks(), vec![("deck-5".to_string(), 2)]);
+}
+
+#[test]
+fn presence_is_passed_on_never_journaled_and_a_full_line_just_misses_it() {
+    let data = dir("presence");
+    let mut hub = Hub::new(config(&data));
+    let (la, _a) = joined(&mut hub, 1, "deck-6", "p-a");
+    let (lb, _b) = joined(&mut hub, 2, "deck-6", "p-b");
+    let _ = la.messages();
+    let here = Presence { slide: Some(1), pointer: Some((10.0, 20.0)), selection: vec![3], ..Default::default() };
+    hub.handle(HubIn::Msg { conn: 1, msg: ClientMsg::Presence(here.clone()) });
+    assert!(lb.messages().iter().any(|m| matches!(m, ServerMsg::Presence { presence, .. } if *presence == here)));
+    assert!(!la.messages().iter().any(|m| matches!(m, ServerMsg::Presence { .. })), "not back to its sender");
+    let journal = std::fs::read_to_string(data.join("sessions").join("deck-6").join("journal.jsonl")).unwrap_or_default();
+    assert!(!journal.contains("presence") && !journal.contains("pointer"));
+    // A line with no room left after its welcome, A's presence and who is in: presence isn't a
+    // reason to drop it.
+    let (tx, rx) = sync_channel(3);
+    hub.handle(HubIn::Join { conn: 3, hello: Hello::new("", ""), claims: claims_for("deck-6", "p-c"), out: tx });
+    for x in 0..5 {
+        hub.handle(HubIn::Msg { conn: 1, msg: ClientMsg::Presence(Presence { pointer: Some((f64::from(x), 0.0)), ..here.clone() }) });
+    }
+    assert_eq!(hub.open_decks(), vec![("deck-6".to_string(), 3)], "still in");
+    drop(rx);
 }

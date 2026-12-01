@@ -56,7 +56,7 @@ pub fn serve(cfg: Config) -> Result<Running, String> {
     let listener = TcpListener::bind(&cfg.listen).map_err(|e| format!("can't listen on {}: {e}", cfg.listen))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let (tx, rx) = channel();
-    let h = hub::Hub::new(cfg.clone());
+    let h = hub::Hub::new(cfg.clone()).with_loader(tx.clone());
     let thread = std::thread::Builder::new().name("hub".into()).spawn(move || h.run(&rx)).map_err(|e| e.to_string())?;
     let (hub_tx, cfg) = (tx.clone(), Arc::new(cfg));
     let next = Arc::new(AtomicU64::new(1));

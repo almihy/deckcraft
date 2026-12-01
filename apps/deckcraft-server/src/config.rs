@@ -21,6 +21,10 @@ pub struct Limits {
     /// disconnected.
     pub rate: f64,
     pub burst: f64,
+    /// Presence a client may send per second on average, and in a burst (apart from the above);
+    /// past that it is dropped.
+    pub presence_rate: f64,
+    pub presence_burst: f64,
     /// Messages queued for one client before it counts as stuck and is disconnected.
     pub queue: usize,
     /// Connections at once.
@@ -37,6 +41,8 @@ impl Default for Limits {
             idle_timeout: Duration::from_secs(45),
             rate: 100.0,
             burst: 400.0,
+            presence_rate: 40.0,
+            presence_burst: 80.0,
             queue: 1024,
             max_connections: 1024,
             max_people: 256,
@@ -58,9 +64,11 @@ pub struct Config {
     pub serve_media: bool,
     /// A version is saved this often while a deck is edited.
     pub save_every: Duration,
-    /// A deck nobody is in stays loaded this long (people coming back after a restart or a drop
-    /// resume into it), then it is saved and closed.
+    /// A deck nobody is in stays loaded this long, then it is saved and unloaded.
     pub linger: Duration,
+    /// An unloaded deck's session files stay this long: someone away that long (offline with
+    /// edits queued) still comes back into the same session; after it, into a new one.
+    pub keep: Duration,
     /// `Access-Control-Allow-Origin` for media requests.
     pub allow_origin: String,
     pub limits: Limits,
@@ -117,6 +125,12 @@ impl Config {
             serve_media,
             save_every,
             linger: secs("DECKCRAFT_LINGER_SECONDS", 600)?,
+            keep: Duration::from_secs_f64(
+                env("DECKCRAFT_KEEP_SESSION_DAYS")
+                    .map_or(Ok(30.0), |v| v.trim().parse::<f64>().map_err(|_| format!("DECKCRAFT_KEEP_SESSION_DAYS={v} isn't a number")))?
+                    .max(0.0)
+                    * 86_400.0,
+            ),
             allow_origin: env("DECKCRAFT_ALLOW_ORIGIN").unwrap_or_else(|| "*".into()),
             limits,
         })

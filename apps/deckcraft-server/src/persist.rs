@@ -1,7 +1,8 @@
 //! What the server keeps on its own disk so a restart (or a crash) loses nothing: per deck being
 //! edited, `{data}/sessions/{deck}/state.json` (the session's state as of the last version or
 //! stop) and `journal.jsonl` (what happened since, one line each, written and synced before
-//! anyone hears of it). On start, every session found is restored and its journal replayed.
+//! anyone hears of it). A session holding edits no version has is restored on start; the others
+//! are read when someone joins, and their files are removed once unused for a while.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -14,13 +15,20 @@ use serde::{Deserialize, Serialize};
 use crate::storage::Editor;
 
 /// A session's lasting state beside the core's: who each client id is, who edited since the last
-/// version, and whether something wasn't saved yet.
+/// version, whether something wasn't saved yet, the pictures the deck may use and what the file in
+/// storage was when the session last read or wrote it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Saved {
     pub state: SessionState,
     pub who: BTreeMap<u32, Editor>,
     pub editors: BTreeSet<Editor>,
     pub dirty: bool,
+    /// Content hashes the deck may use and its people fetch.
+    #[serde(default)]
+    pub media: BTreeSet<String>,
+    /// The SHA-256 of the file in storage (`None`: unknown, from before it was kept).
+    #[serde(default)]
+    pub stored: Option<String>,
 }
 
 /// One journal line.
@@ -33,6 +41,8 @@ pub enum Line {
     Who { client: u32, editor: Editor },
     /// A version was saved (the editors start over).
     Versioned,
+    /// The deck may use (and its people fetch) the media with this content hash.
+    Media { hash: String },
 }
 
 /// A deck's folder of session files.
@@ -118,6 +128,12 @@ impl Persist {
             buf.push(b'\n');
         }
         f.write_all(&buf).and_then(|()| f.sync_data()).map_err(|e| format!("can't write the journal: {e}"))
+    }
+
+    /// How long ago the session's state was last written (`None`: unknown).
+    pub fn age(&self, now: std::time::SystemTime) -> Option<std::time::Duration> {
+        let at = std::fs::metadata(self.dir.join("state.json")).and_then(|m| m.modified()).ok()?;
+        now.duration_since(at).ok()
     }
 
     /// The session is over (saved): its files go.

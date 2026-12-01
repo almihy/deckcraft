@@ -156,14 +156,23 @@ pub fn serve(mut stream: TcpStream, conn: u64, cfg: &Config, hub: &Sender<HubIn>
             }
         }
         (m @ ("GET" | "PUT"), p) if p.starts_with("/media/") && cfg.serve_media => {
-            media(&mut stream, cfg, &head, m == "PUT", p.trim_start_matches("/media/"))
+            media(&mut stream, cfg, hub, &head, m == "PUT", p.trim_start_matches("/media/"))
         }
         _ => text(&mut stream, cfg, "404 Not Found", "not here"),
     }
 }
 
-/// `GET` / `PUT /media/{sha256}`, signed in with a session token (putting needs one that may edit).
-fn media(stream: &mut TcpStream, cfg: &Config, head: &Head, put: bool, h: &str) {
+/// Ask the hub about media `h` for the token's deck (see [`HubIn::Media`]).
+fn ask_hub(hub: &Sender<HubIn>, deck: &str, h: &str, put: bool) -> Result<(), String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    hub.send(HubIn::Media { deck: deck.to_string(), hash: h.to_string(), put, reply: tx }).map_err(|_| "the server is stopping".to_string())?;
+    rx.recv_timeout(Duration::from_secs(10)).map_err(|_| "the hub isn't answering".to_string())?
+}
+
+/// `GET` / `PUT /media/{sha256}`, signed in with a session token for a deck: getting only what
+/// that deck uses or was given, putting only with a token that may edit (the deck may use it
+/// from then on).
+fn media(stream: &mut TcpStream, cfg: &Config, hub: &Sender<HubIn>, head: &Head, put: bool, h: &str) {
     let bearer = head.header("authorization").and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
     let claims = match token::verify(bearer, &cfg.secret, token::now_secs()) {
         Ok(c) => c,
@@ -173,6 +182,9 @@ fn media(stream: &mut TcpStream, cfg: &Config, head: &Head, put: bool, h: &str) 
         return text(stream, cfg, "404 Not Found", &e);
     }
     if !put {
+        if let Err(e) = ask_hub(hub, &claims.deck, h, false) {
+            return text(stream, cfg, "404 Not Found", &e);
+        }
         return match cfg.media.get(h) {
             Ok(Some(b)) => respond(stream, cfg, "200 OK", "application/octet-stream", &b),
             Ok(None) => text(stream, cfg, "404 Not Found", "no such media"),
@@ -191,9 +203,13 @@ fn media(stream: &mut TcpStream, cfg: &Config, head: &Head, put: bool, h: &str) 
     if stream.read_exact(&mut body).is_err() {
         return;
     }
-    match cfg.media.put(h, &body) {
+    if let Err(e) = cfg.media.put(h, &body) {
+        return text(stream, cfg, "400 Bad Request", &e);
+    }
+    // The deck may use it before the uploader hears it is kept (its batch comes after).
+    match ask_hub(hub, &claims.deck, h, true) {
         Ok(()) => text(stream, cfg, "200 OK", "kept"),
-        Err(e) => text(stream, cfg, "400 Bad Request", &e),
+        Err(e) => text(stream, cfg, "503 Service Unavailable", &e),
     }
 }
 
@@ -273,8 +289,16 @@ fn session(stream: TcpStream, conn: u64, cfg: &Config, hub: &Sender<HubIn>) {
     }
     let _ = ws.get_mut().read.set_read_timeout(Some(limits.idle_timeout));
     let mut bucket = Bucket { rate: limits.rate, burst: limits.burst, tokens: limits.burst, at: Instant::now() };
+    let mut presence = Bucket { rate: limits.presence_rate, burst: limits.presence_burst, tokens: limits.presence_burst, at: Instant::now() };
     loop {
         match read_msg(&mut ws, limits.max_message) {
+            // Presence over its own limit is dropped (the next one says where they are).
+            Some(Ok(ClientMsg::Presence(_))) if !presence.take(Instant::now()) => {}
+            Some(Ok(msg @ ClientMsg::Presence(_))) => {
+                if hub.send(HubIn::Msg { conn, msg }).is_err() {
+                    break;
+                }
+            }
             Some(Ok(msg)) => {
                 if !bucket.take(Instant::now()) {
                     log::info!("event=dropped conn={conn} reason=rate");

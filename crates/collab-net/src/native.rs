@@ -89,8 +89,6 @@ fn run(host: &str, url: &str, conn: u64, max: usize, out: &Receiver<Vec<u8>>, ev
     };
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    // The same socket, to shorten its reads once the handshakes are done.
-    let raw = stream.try_clone();
     let cfg = WebSocketConfig::default().max_message_size(Some(max)).max_frame_size(Some(max));
     // TLS first for a `wss://` URL.
     let mut ws: WebSocket<MaybeTlsStream<TcpStream>> = match tungstenite::client_tls_with_config(url, stream, Some(cfg), None) {
@@ -98,8 +96,14 @@ fn run(host: &str, url: &str, conn: u64, max: usize, out: &Receiver<Vec<u8>>, ev
         Err(e) => return format!("handshake failed: {e}"),
     };
     // Short reads, so what there is to send goes out promptly (TLS keeps a record read in part).
-    if let Ok(raw) = raw {
-        let _ = raw.set_read_timeout(Some(Duration::from_millis(20)));
+    // On the socket the connection reads from: a copy's timeout isn't the original's on Windows.
+    let tcp = match ws.get_mut() {
+        MaybeTlsStream::Plain(s) => Some(&*s),
+        MaybeTlsStream::Rustls(s) => Some(&s.sock),
+        _ => None,
+    };
+    if let Some(tcp) = tcp {
+        let _ = tcp.set_read_timeout(Some(Duration::from_millis(20)));
     }
     if events.send(Event::Open(conn)).is_err() {
         return String::new();
