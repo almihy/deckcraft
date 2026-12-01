@@ -17,7 +17,7 @@ pub mod native;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
 
-pub use driver::{Config, Driver, Job, Peer, Socket, State, Status};
+pub use driver::{Config, Driver, Job, PRESENCE_INTERVAL, Peer, Socket, State, Status, Throttle};
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::NativeLink;
 #[cfg(not(target_arch = "wasm32"))]

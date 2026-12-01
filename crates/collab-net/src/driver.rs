@@ -4,18 +4,20 @@
 //! keep-alive interval, a connection that goes silent counted as dropped, messages paced under
 //! the server's rate limit (everything queued offline leaves at once otherwise), a batch that
 //! uses a new picture held (with every batch after it) until the picture's bytes are uploaded, and
-//! pictures the deck shows without their bytes fetched. The native and browser layers feed it
-//! their sockets' events and run the media jobs it hands out.
+//! pictures the deck shows without their bytes fetched, and the participant's presence sent when
+//! it changes, at most [`PRESENCE_INTERVAL`] apart (latest wins), beside the paced queue so a
+//! batch waiting for its pictures never holds it up. The native and browser layers feed it their
+//! sockets' events and run the media jobs it hands out.
 //!
 //! After FigCraft's `crates/collab-net/src/driver.rs`, `join.rs` and `throttle.rs`
-//! (storytold/figcraft, MIT OR Apache-2.0), cut to document sync and media.
+//! (storytold/figcraft, MIT OR Apache-2.0), cut to document sync, media and presence.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
 use deckcraft_collab::media::hashes_in;
-use deckcraft_collab::message::{self, ClientMsg, Person, ServerMsg};
+use deckcraft_collab::message::{self, ClientMsg, Person, Presence, ServerMsg};
 use serde::Serialize;
 // `std::time::Instant` natively; the browser's clock in the web build.
 use web_time::Instant;
@@ -47,6 +49,61 @@ pub trait Peer {
     fn missing_media(&self) -> Vec<String>;
     /// Fetched bytes arrived; false when they weren't wanted or aren't what the hash names.
     fn media_arrived(&mut self, hash: &str, bytes: Arc<Vec<u8>>) -> bool;
+    /// Where the participant is now (sent when it changes); `None`: nowhere to show.
+    fn presence(&mut self) -> Option<Presence> {
+        None
+    }
+}
+
+/// Presence goes out at most this often (about 30 a second).
+pub const PRESENCE_INTERVAL: Duration = Duration::from_millis(33);
+
+/// Latest-wins throttling: at most one value per interval goes out; a value offered sooner waits
+/// (replacing any older waiting value) until the interval has passed, so the last one is never
+/// lost. FigCraft's `Throttle` (`crates/collab-net/src/throttle.rs`).
+#[derive(Debug)]
+pub struct Throttle<T> {
+    interval: Duration,
+    last: Option<Instant>,
+    pending: Option<T>,
+}
+
+impl<T> Throttle<T> {
+    pub fn new(interval: Duration) -> Self {
+        Self { interval, last: None, pending: None }
+    }
+
+    /// Offer `v` at `now`: returns it when it may go out now, else keeps it for
+    /// [`take_due`](Self::take_due).
+    pub fn offer(&mut self, v: T, now: Instant) -> Option<T> {
+        if self.last.is_some_and(|l| now.saturating_duration_since(l) < self.interval) {
+            self.pending = Some(v);
+            return None;
+        }
+        self.last = Some(now);
+        self.pending = None;
+        Some(v)
+    }
+
+    /// When the waiting value may go out (none waiting: `None`).
+    pub fn due(&self) -> Option<Instant> {
+        self.pending.as_ref()?;
+        Some(self.last.map_or_else(Instant::now, |l| l + self.interval))
+    }
+
+    /// The waiting value, once its time has come.
+    pub fn take_due(&mut self, now: Instant) -> Option<T> {
+        if self.due().is_some_and(|d| d <= now) {
+            self.last = Some(now);
+            return self.pending.take();
+        }
+        None
+    }
+
+    /// Forget the waiting value.
+    pub fn clear(&mut self) {
+        self.pending = None;
+    }
 }
 
 /// Work for the media store, which the platform layer runs and reports back
@@ -150,6 +207,9 @@ pub struct Driver<S: Socket> {
     held: bool,
     stopped: bool,
     reported: Option<Status>,
+    /// The presence last sent on this connection (`None`: none yet: the next goes out).
+    presence_sent: Option<Presence>,
+    presence: Throttle<Presence>,
 }
 
 impl<S: Socket> Driver<S> {
@@ -178,6 +238,8 @@ impl<S: Socket> Driver<S> {
             held: false,
             stopped: false,
             reported: None,
+            presence_sent: None,
+            presence: Throttle::new(PRESENCE_INTERVAL),
         }
     }
 
@@ -223,6 +285,9 @@ impl<S: Socket> Driver<S> {
                 self.state = State::Live;
                 self.reason = None;
                 self.attempt = 0;
+                // Others hear where this participant is again, changed or not.
+                self.presence_sent = None;
+                self.presence.clear();
             }
             ServerMsg::Refused { reason } => {
                 log::info!("live session: refused: {reason}");
@@ -260,6 +325,8 @@ impl<S: Socket> Driver<S> {
     fn lost(&mut self, now: Instant) {
         self.open = false;
         self.queue.clear();
+        self.presence_sent = None;
+        self.presence.clear();
         self.state = State::Offline;
         if self.stopped || self.held {
             return;
@@ -374,6 +441,9 @@ impl<S: Socket> Driver<S> {
                 }
             }
             self.send(peer, now);
+            if self.open && self.state == State::Live {
+                self.send_presence(peer, now);
+            }
         }
         for h in peer.missing_media() {
             if !self.fetching.contains(&h) && self.may_try(&h, now) {
@@ -381,6 +451,29 @@ impl<S: Socket> Driver<S> {
                 self.retry.remove(&h);
                 self.jobs.push(Job::Get(h));
             }
+        }
+    }
+
+    /// Send the participant's presence when it changed, at most every [`PRESENCE_INTERVAL`] (a
+    /// newer one replaces one waiting its turn).
+    fn send_presence(&mut self, peer: &mut dyn Peer, now: Instant) {
+        if let Some(p) = peer.presence()
+            && self.presence_sent.as_ref() != Some(&p)
+        {
+            let go = self.presence.offer(p, now);
+            self.emit_presence(peer, go, now);
+        }
+        let due = self.presence.take_due(now);
+        self.emit_presence(peer, due, now);
+    }
+
+    fn emit_presence(&mut self, peer: &mut dyn Peer, p: Option<Presence>, now: Instant) {
+        let Some(p) = p else { return };
+        let Ok(bytes) = message::encode(&ClientMsg::Presence(p.clone())) else { return };
+        self.presence_sent = Some(p);
+        if !self.sock.send(&bytes) {
+            self.sock.close();
+            self.on_close(peer, "can't send", now);
         }
     }
 
@@ -444,6 +537,7 @@ impl<S: Socket> Driver<S> {
                 let wait = ((1.0 - self.tokens).max(0.0) / self.cfg.rate * 1e6).ceil() as u64;
                 t.push(self.paced_at + Duration::from_micros(wait));
             }
+            t.extend(self.presence.due());
         }
         t.extend(self.retry.values().copied());
         t.into_iter().min()

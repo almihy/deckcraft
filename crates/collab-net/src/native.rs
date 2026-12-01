@@ -1,7 +1,7 @@
 //! The native client: a [`Driver`] over a tungstenite WebSocket on a thread of its own, media jobs
 //! run on threads against a [`MediaStore`]. The caller owns the session and pumps the link
 //! ([`NativeLink::pump`]); [`NativeLink::wait`] blocks until something arrives or the driver has
-//! something to do. `ws://` only (the agent's link through TLS comes with it).
+//! something to do. `ws://` and `wss://` (TLS through rustls, checked against the webpki roots).
 
 use std::io::ErrorKind;
 use std::net::TcpStream;
@@ -10,6 +10,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel}
 use std::time::Duration;
 
 use tungstenite::protocol::WebSocketConfig;
+use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 use web_time::Instant;
 
@@ -34,9 +35,12 @@ pub struct NativeSocket {
     max_message: usize,
 }
 
-/// `host:port` and the request path of a `ws://` URL.
+/// `host:port` and the request path of a `ws://` or `wss://` URL.
 fn parse(url: &str) -> Result<(String, String), String> {
-    let rest = url.strip_prefix("ws://").ok_or_else(|| format!("{url}: only ws:// URLs are supported here"))?;
+    let (rest, port) = match url.strip_prefix("wss://") {
+        Some(r) => (r, 443),
+        None => (url.strip_prefix("ws://").ok_or_else(|| format!("{url}: only ws:// and wss:// URLs are supported"))?, 80),
+    };
     let (host, path) = match rest.find('/') {
         Some(i) => (rest.get(..i).unwrap_or(""), rest.get(i..).unwrap_or("/")),
         None => (rest, "/"),
@@ -44,7 +48,7 @@ fn parse(url: &str) -> Result<(String, String), String> {
     if host.is_empty() {
         return Err(format!("{url}: no host"));
     }
-    let host = if host.contains(':') && !host.ends_with(']') { host.to_string() } else { format!("{host}:80") };
+    let host = if host.contains(':') && !host.ends_with(']') { host.to_string() } else { format!("{host}:{port}") };
     Ok((host, path.to_string()))
 }
 
@@ -85,13 +89,18 @@ fn run(host: &str, url: &str, conn: u64, max: usize, out: &Receiver<Vec<u8>>, ev
     };
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    // The same socket, to shorten its reads once the handshakes are done.
+    let raw = stream.try_clone();
     let cfg = WebSocketConfig::default().max_message_size(Some(max)).max_frame_size(Some(max));
-    let mut ws: WebSocket<TcpStream> = match tungstenite::client::client_with_config(url, stream, Some(cfg)) {
+    // TLS first for a `wss://` URL.
+    let mut ws: WebSocket<MaybeTlsStream<TcpStream>> = match tungstenite::client_tls_with_config(url, stream, Some(cfg), None) {
         Ok((ws, _)) => ws,
         Err(e) => return format!("handshake failed: {e}"),
     };
-    // Short reads, so what there is to send goes out promptly.
-    let _ = ws.get_mut().set_read_timeout(Some(Duration::from_millis(20)));
+    // Short reads, so what there is to send goes out promptly (TLS keeps a record read in part).
+    if let Ok(raw) = raw {
+        let _ = raw.set_read_timeout(Some(Duration::from_millis(20)));
+    }
     if events.send(Event::Open(conn)).is_err() {
         return String::new();
     }
@@ -227,6 +236,7 @@ mod tests {
     fn urls_name_a_host_and_a_path() {
         assert_eq!(super::parse("ws://127.0.0.1:8792/live").unwrap(), ("127.0.0.1:8792".into(), "/live".into()));
         assert_eq!(super::parse("ws://example.org").unwrap(), ("example.org:80".into(), "/".into()));
+        assert_eq!(super::parse("wss://example.org/live").unwrap(), ("example.org:443".into(), "/live".into()));
         assert!(super::parse("http://x").is_err());
     }
 }

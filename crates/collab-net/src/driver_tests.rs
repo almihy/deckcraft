@@ -1,12 +1,13 @@
 //! The driver against a real session server in the same process, over a fake socket: reconnects
 //! with growing pauses, a refusal ends it, a batch with a new picture waits for its upload (and
 //! the batches after it wait behind it), a missing picture is fetched (and fetched again after a
-//! failure), held offline it edits on and catches up, and a long queue leaves at the pace.
+//! failure), held offline it edits on and catches up, a long queue leaves at the pace, and
+//! presence goes out throttled, latest wins, beside a queue that waits.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use deckcraft_collab::message::{self, Access, ClientMsg, Hello, ServerMsg};
+use deckcraft_collab::message::{self, Access, ClientMsg, Hello, Presence, ServerMsg};
 use deckcraft_collab::{Client, Limits, NoRecompute, Outgoing, Presentation, Server};
 use deckcraft_model::{Shape, ShapeId, Slide, SlideId, Xfrm};
 use web_time::Instant;
@@ -45,11 +46,12 @@ struct TestPeer {
     media: deckcraft_collab::MediaBytes,
     out: Vec<ClientMsg>,
     received: usize,
+    here: Option<Presence>,
 }
 
 impl TestPeer {
     fn new() -> TestPeer {
-        TestPeer { client: None, media: Default::default(), out: vec![], received: 0 }
+        TestPeer { client: None, media: Default::default(), out: vec![], received: 0, here: None }
     }
 
     fn edit(&mut self, f: impl FnOnce(&mut Presentation)) {
@@ -93,6 +95,9 @@ impl Peer for TestPeer {
     }
     fn media_arrived(&mut self, hash: &str, bytes: Arc<Vec<u8>>) -> bool {
         self.client.as_mut().is_some_and(|c| c.media_arrived(hash, bytes).unwrap_or(false))
+    }
+    fn presence(&mut self) -> Option<Presence> {
+        self.here.clone()
     }
 }
 
@@ -344,4 +349,63 @@ fn a_long_queue_leaves_at_the_pace() {
         rounds += 1;
     }
     assert_eq!(r.server.document().slides[0].shapes.len(), 60);
+}
+
+/// The presences the driver sent since the last call.
+fn presences(d: &mut Driver<FakeSocket>) -> Vec<Presence> {
+    let sent = std::mem::take(&mut d.sock.sent);
+    sent.iter()
+        .filter_map(|b| match message::decode::<ClientMsg>(b, usize::MAX) {
+            Ok(ClientMsg::Presence(p)) => Some(p),
+            _ => None,
+        })
+        .collect()
+}
+
+fn at(x: f64) -> Presence {
+    Presence { slide: Some(1), pointer: Some((x, 0.0)), ..Default::default() }
+}
+
+#[test]
+fn presence_goes_out_when_it_changes_throttled_latest_wins_and_again_after_a_reconnect() {
+    let mut r = Rig::new();
+    r.p.here = Some(at(1.0));
+    r.d.tick(&mut r.p, r.t);
+    assert_eq!(presences(&mut r.d), vec![at(1.0)]);
+    // Unchanged: nothing more.
+    r.d.tick(&mut r.p, r.t);
+    assert!(presences(&mut r.d).is_empty());
+    // Three moves at once: none goes before the interval, then only the last.
+    for x in [2.0, 3.0, 4.0] {
+        r.p.here = Some(at(x));
+        r.d.tick(&mut r.p, r.t);
+    }
+    assert!(presences(&mut r.d).is_empty());
+    assert!(r.d.deadline().is_some_and(|d| d > r.t), "the driver asks to be woken for it");
+    r.later(crate::PRESENCE_INTERVAL);
+    r.d.tick(&mut r.p, r.t);
+    assert_eq!(presences(&mut r.d), vec![at(4.0)]);
+    // Back after a drop: the same presence goes out again for the others.
+    r.drop_connection();
+    r.t = r.d.deadline().unwrap();
+    r.d.tick(&mut r.p, r.t);
+    r.d.on_open(&mut r.p, r.t);
+    r.later(Duration::from_secs(1));
+    r.settle();
+    assert_eq!(r.d.state(), State::Live);
+    assert_eq!(r.server.presence(r.id.unwrap()), Some(&at(4.0)), "the server knows where it is again");
+}
+
+#[test]
+fn presence_goes_out_while_a_batch_waits_for_its_picture() {
+    let mut r = Rig::new();
+    let png: Vec<u8> = (0..999u32).map(|i| (i % 13) as u8).collect();
+    r.p.edit(|d| {
+        d.add_media("p.png", "image/png", png.clone());
+    });
+    r.settle();
+    assert_eq!(r.d.take_jobs().len(), 1, "the upload is under way");
+    r.p.here = Some(at(9.0));
+    r.d.tick(&mut r.p, r.t);
+    assert_eq!(presences(&mut r.d), vec![at(9.0)]);
 }

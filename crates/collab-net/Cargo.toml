@@ -15,9 +15,10 @@ serde = { workspace = true }
 # `std::time::Instant` natively, the browser's clock in the web build.
 web-time = "1"
 
-# Native: blocking tungstenite on a thread per connection; media over HTTP with ureq.
+# Native: blocking tungstenite on a thread per connection (`wss://` through rustls with ring and
+# the webpki roots, as ureq already uses); media over HTTP with ureq.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 ureq = "3"
 
 # The browser: the page's WebSocket and fetch.
