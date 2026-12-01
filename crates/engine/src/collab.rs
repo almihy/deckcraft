@@ -80,11 +80,18 @@ impl Recompute for EngineRecompute {
         for owner in owners {
             let ids: BTreeSet<u32> =
                 touched.iter().filter_map(|o| matches!(o, Obj::Shape(w, _) if *w == owner).then(|| o.own_id()).flatten()).collect();
-            let Some(list) = owner_shapes_mut(doc, owner) else { continue };
-            if has_empty_group(list, 0) {
-                drop_empty_groups(list, 0);
+            // Worked on a copy, written back only when something changed: an unchanged slide
+            // stays shared, so the follow-up's diff doesn't look inside it.
+            let Some(mut list) = owner_shapes(doc, owner).cloned() else { continue };
+            if has_empty_group(&list, 0) {
+                drop_empty_groups(&mut list, 0);
             }
-            refit_touched(list, &ids, 0);
+            refit_touched(&mut list, &ids, 0);
+            if owner_shapes(doc, owner).is_some_and(|l| *l != list)
+                && let Some(l) = owner_shapes_mut(doc, owner)
+            {
+                *l = list;
+            }
         }
         for s in slides {
             let Some(i) = doc.slide_index(deckcraft_model::SlideId(s)) else { continue };
@@ -167,6 +174,14 @@ fn fix_sections(doc: &mut Presentation) {
     }
     if sections != doc.sections {
         doc.sections = sections;
+    }
+}
+
+fn owner_shapes(doc: &Presentation, o: Owner) -> Option<&Vec<Shape>> {
+    match o {
+        Owner::Slide(s) => doc.slides.iter().find(|x| x.id.0 == s).map(|x| &x.shapes),
+        Owner::Master(m) => doc.masters.iter().find(|x| x.id.0 == m).map(|x| &x.shapes),
+        Owner::Layout(l) => doc.masters.iter().find_map(|m| m.layouts.iter().find(|y| y.id.0 == l)).map(|y| &y.shapes),
     }
 }
 
@@ -413,6 +428,10 @@ impl Session {
     /// `edit.undo` / `edit.redo` in a session: the user's own steps.
     pub(crate) fn collab_undo(&mut self, redo: bool) -> Option<Result<Value>> {
         if self.collab.as_ref().is_none_or(|l| l.client.is_none() || l.snapshot_undo) {
+            return None;
+        }
+        // Another document open beside the live one undoes as ever.
+        if self.active().map(|d| d.uid) != self.collab.as_ref().map(|l| l.uid) {
             return None;
         }
         self.settle_composition();

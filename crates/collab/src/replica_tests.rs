@@ -287,7 +287,7 @@ pub(crate) fn random_edit(doc: &mut Presentation, rng: &mut Rng) {
 fn applying_a_diff_gives_the_edited_presentation_and_a_snapshot_rebuilds_it() {
     for seed in 0..300 {
         let mut rng = Rng::new(seed);
-        let mut a = Replica::new(base());
+        let mut a = Replica::new(base()).unwrap();
         a.document_mut().set_id_space(Some(3));
         for round in 0..6 {
             let mut b = a.document().clone();
@@ -312,7 +312,7 @@ fn applying_a_diff_gives_the_edited_presentation_and_a_snapshot_rebuilds_it() {
 
 #[test]
 fn an_untouched_edit_is_no_change_and_one_fill_is_one_write() {
-    let a = Replica::new(base());
+    let a = Replica::new(base()).unwrap();
     let same = Arc::new(a.document().clone());
     assert!(diff(&a, &same).unwrap().changes.is_empty());
     let mut b = a.document().clone();
@@ -328,7 +328,7 @@ fn an_untouched_edit_is_no_change_and_one_fill_is_one_write() {
 
 #[test]
 fn a_reordered_comment_keeps_its_id_and_an_edited_one_too() {
-    let a = Replica::new(base());
+    let a = Replica::new(base()).unwrap();
     let si = a.document().slides.iter().position(|s| !s.comments.is_empty()).unwrap();
     let slide = a.document().slides[si].id.0;
     let ids = |r: &Replica| r.children(Obj::Slide(slide)).into_iter().filter(|o| matches!(o, Obj::Comment(..))).collect::<Vec<_>>();
@@ -348,7 +348,7 @@ fn a_reordered_comment_keeps_its_id_and_an_edited_one_too() {
 
 #[test]
 fn values_that_dont_read_or_lie_out_of_range_are_refused() {
-    let a = Replica::new(base());
+    let a = Replica::new(base()).unwrap();
     let slide = a.document().slides[0].id.0;
     let id = a.document().slides[0].shapes[0].id.0;
     let shape = Obj::Shape(Owner::Slide(slide), id);
@@ -367,7 +367,7 @@ fn values_that_dont_read_or_lie_out_of_range_are_refused() {
 
 #[test]
 fn a_group_cant_go_inside_itself() {
-    let mut a = Replica::new(base());
+    let mut a = Replica::new(base()).unwrap();
     let s = a.document().slides.iter().find(|s| !s.comments.is_empty()).unwrap();
     let o = Owner::Slide(s.id.0);
     let g = s.shapes.iter().find(|x| matches!(x.kind, ShapeKind::Group { .. })).unwrap().id.0;
@@ -377,4 +377,30 @@ fn a_group_cant_go_inside_itself() {
     a.apply(&[Change::Create { obj: Obj::Shape(o, 9999), parent: Some(g), pos: "a5".into(), value }], Mode::Strict).unwrap();
     let mv = Change::Move { obj: Obj::Shape(o, g), parent: Some(9999), pos: "a0".into() };
     assert!(a.clone().apply(&[mv], Mode::Strict).is_err());
+}
+
+#[test]
+#[ignore = "prints how long one edit's diff takes on a large deck: cargo test -p deckcraft-collab --release -- --ignored --nocapture diff_cost"]
+fn diff_cost_on_a_large_deck() {
+    let mut p = base();
+    let layout = p.masters[0].layouts[1].id;
+    for _ in 0..200 {
+        let mut s = deckcraft_model::defaults::new_slide(&mut p, layout).unwrap();
+        for j in 0..40 {
+            let id = ShapeId(p.alloc_id().unwrap());
+            s.shapes.push(rect(id, f64::from(j), 0.0));
+        }
+        p.slides.push(Arc::new(s));
+    }
+    let a = Replica::new(p).unwrap();
+    let mut b = a.document().clone();
+    Arc::make_mut(&mut b.slides[100]).shapes[3].fill = Some(Fill::Solid { color: ColorRef::rgb(Rgba::rgb(9, 9, 9)) });
+    let b = Arc::new(b);
+    let t = std::time::Instant::now();
+    let n = 20;
+    for _ in 0..n {
+        let d = diff(&a, &b).unwrap();
+        assert_eq!(d.changes.len(), 1);
+    }
+    println!("{} objects: one fill diffs in {:?}", a.object_count(), t.elapsed() / n);
 }

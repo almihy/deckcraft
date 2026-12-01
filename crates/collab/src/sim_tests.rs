@@ -12,7 +12,7 @@ use crate::change::{Change, Json, Obj, Owner};
 use crate::message::{self, Access, ClientMsg, Hello, ServerMsg};
 use crate::replica_tests::{base, random_edit, rect};
 use crate::sim::{Rng, Sim};
-use crate::{BatchKind, CatchUp, Client, Limits, NoRecompute, Notice, Outgoing, Recompute, Server};
+use crate::{BatchKind, CatchUp, Client, Limits, NoRecompute, Notice, Outgoing, Recompute, Replica, Server};
 
 /// A toy derived value: a slide's name is how many shapes it has at the top.
 pub(crate) struct Count;
@@ -189,7 +189,7 @@ fn joining_checks_protocol_and_token_and_editors_get_free_id_spaces() {
     // A deck that already holds ids of space 1 (an earlier session's).
     let id = 1 << ID_SPACE_SHIFT | 5;
     Arc::make_mut(&mut doc.slides[0]).shapes.push(rect(ShapeId(id), 0.0, 0.0));
-    let mut s = Server::new(doc, "tok", Limits::default());
+    let mut s = Server::new(doc, "tok", Limits::default()).unwrap();
     assert!(matches!(s.join(Hello::new("wrong", "x")), Err(ServerMsg::Refused { .. })));
     assert!(matches!(s.join(Hello { protocol: 99, ..Hello::new("tok", "x") }), Err(ServerMsg::Refused { .. })));
     let a = join(&mut s);
@@ -201,7 +201,7 @@ fn joining_checks_protocol_and_token_and_editors_get_free_id_spaces() {
 
 #[test]
 fn a_deck_with_every_id_space_taken_refuses_another_editor_cleanly() {
-    let mut s = Server::new(base(), "", Limits { max_peers: usize::MAX, ..Limits::default() });
+    let mut s = Server::new(base(), "", Limits { max_peers: usize::MAX, ..Limits::default() }).unwrap();
     for _ in 0..deckcraft_model::MAX_ID_SPACE {
         s.join(Hello::new("", "x")).unwrap();
     }
@@ -211,7 +211,7 @@ fn a_deck_with_every_id_space_taken_refuses_another_editor_cleanly() {
 
 #[test]
 fn both_add_a_shape_at_once_and_both_survive_in_one_order() {
-    let mut s = Server::new(base(), "tok", Limits::default());
+    let mut s = Server::new(base(), "tok", Limits::default()).unwrap();
     let (mut a, mut b) = (join(&mut s), join(&mut s));
     let add = |c: &mut Client| {
         let id = ShapeId(c.document().id_space.alloc().unwrap());
@@ -229,7 +229,7 @@ fn both_add_a_shape_at_once_and_both_survive_in_one_order() {
 
 #[test]
 fn the_server_refuses_ids_outside_the_senders_space_edits_to_deleted_objects_and_viewers() {
-    let mut s = Server::new(base(), "tok", Limits::default());
+    let mut s = Server::new(base(), "tok", Limits::default()).unwrap();
     let mut a = join(&mut s);
     let mut v = join_as(&mut s, Access::View);
     let slide = s.document().slides[0].id.0;
@@ -265,7 +265,7 @@ fn the_server_refuses_ids_outside_the_senders_space_edits_to_deleted_objects_and
 
 #[test]
 fn a_refused_batch_rolls_back_and_leaves_the_undo_history_with_a_notice() {
-    let mut s = Server::new(base(), "tok", Limits::default());
+    let mut s = Server::new(base(), "tok", Limits::default()).unwrap();
     let (mut a, mut b) = (join(&mut s), join(&mut s));
     // b fills shape 0 while a deletes it; a's deletion is ordered first.
     let fb = edit(&mut b, |d| Arc::make_mut(&mut d.slides[0]).shapes[0].fill = Some(red())).unwrap();
@@ -284,7 +284,7 @@ fn a_refused_batch_rolls_back_and_leaves_the_undo_history_with_a_notice() {
 
 #[test]
 fn an_undo_waits_for_its_edit_to_be_confirmed() {
-    let mut s = Server::new(base(), "tok", Limits::default());
+    let mut s = Server::new(base(), "tok", Limits::default()).unwrap();
     let mut a = join(&mut s);
     let e = edit(&mut a, |d| Arc::make_mut(&mut d.slides[0]).shapes[0].fill = Some(red())).unwrap();
     // Undo at once: shown, but nothing goes out before the edit is confirmed.
@@ -298,7 +298,7 @@ fn an_undo_waits_for_its_edit_to_be_confirmed() {
 
 #[test]
 fn edits_made_offline_go_out_on_reconnect_in_order() {
-    let mut s = Server::new(base(), "tok", Limits::default());
+    let mut s = Server::new(base(), "tok", Limits::default()).unwrap();
     let (mut a, mut b) = (join(&mut s), join(&mut s));
     a.disconnect();
     s.leave(a.id());
@@ -345,7 +345,7 @@ fn a_late_joiner_gets_the_deck_as_it_is_and_its_ids_continue_in_its_space() {
 
 #[test]
 fn the_session_state_survives_a_restart_with_its_id_spaces_and_resuming_clients() {
-    let mut s = Server::new(base(), "tok", Limits::default());
+    let mut s = Server::new(base(), "tok", Limits::default()).unwrap();
     let mut a = join(&mut s);
     let m = edit(&mut a, |d| Arc::make_mut(&mut d.slides[0]).name = "Before".into()).unwrap();
     let aid = a.id();
@@ -368,11 +368,11 @@ fn the_session_state_survives_a_restart_with_its_id_spaces_and_resuming_clients(
 
 #[test]
 fn a_session_restarted_without_its_state_starts_the_client_over_and_says_what_was_lost() {
-    let mut s = Server::new(base(), "tok", Limits::default());
+    let mut s = Server::new(base(), "tok", Limits::default()).unwrap();
     let mut a = join(&mut s);
     a.disconnect();
     edit(&mut a, |d| Arc::make_mut(&mut d.slides[0]).name = "Lost".into());
-    let mut fresh = Server::new(base(), "tok", Limits::default());
+    let mut fresh = Server::new(base(), "tok", Limits::default()).unwrap();
     let ClientMsg::Hello(h) = a.reconnect(Hello::new("tok", "Ada")) else { panic!() };
     let (_, out) = fresh.join(h).unwrap();
     deliver(&mut a, &out);
@@ -382,7 +382,7 @@ fn a_session_restarted_without_its_state_starts_the_client_over_and_says_what_wa
 
 #[test]
 fn messages_read_back_in_both_forms_and_hostile_bytes_are_refused() {
-    let mut s = Server::new(base(), "tok", Limits::default());
+    let mut s = Server::new(base(), "tok", Limits::default()).unwrap();
     let mut a = join(&mut s);
     let m = edit(&mut a, |d| Arc::make_mut(&mut d.slides[0]).shapes[0].fill = Some(red())).unwrap();
     let bin = message::encode(&m).unwrap();
@@ -468,4 +468,147 @@ fn undoing_a_group_puts_its_shapes_back_and_redo_groups_them_again() {
     sim.settle(&NoRecompute, 10_000).unwrap();
     sim.converged().unwrap();
     assert_eq!(sim.server.document(), grouped.document());
+}
+
+/// The same presentation with nothing shared (what a recompute that changed nothing may hand
+/// back after copying slides and masters).
+fn unshared(doc: &Presentation) -> Presentation {
+    let mut d = doc.clone();
+    d.slides = d.slides.iter().map(|s| Arc::new((**s).clone())).collect();
+    d.masters = d.masters.iter().map(|m| Arc::new((**m).clone())).collect();
+    d
+}
+
+#[test]
+fn an_unchanged_deck_with_nothing_shared_is_no_change_even_after_concurrent_inserts() {
+    // Concurrent inserts can leave equal position keys; an unchanged list must still be no
+    // change (a no-op move here would make every repair send another).
+    for seed in 400..410 {
+        let sim = run(seed, 4, 60, &NoRecompute, true, false, Limits::default());
+        let r = sim.server.replica();
+        let d = crate::diff(r, &Arc::new(unshared(r.document()))).unwrap();
+        let keys: Vec<(u32, Option<&str>)> = r.document().slides.iter().map(|x| (x.id.0, r.key(Obj::Slide(x.id.0)))).collect();
+        assert!(d.changes.is_empty(), "seed {seed}: {:?} {keys:?}", d.changes);
+    }
+}
+
+#[test]
+fn a_slide_given_a_deleted_layout_is_refused_and_so_is_deleting_a_used_layout() {
+    let mut s = Server::new(base(), "tok", Limits::default()).unwrap();
+    let (mut a, mut b) = (join(&mut s), join(&mut s));
+    let used: BTreeSet<u32> = s.document().slides.iter().map(|x| x.layout.0).collect();
+    let free = s.document().masters[0].layouts.iter().position(|l| !used.contains(&l.id.0)).unwrap();
+    let free_id = s.document().masters[0].layouts[free].id;
+    // A deletes an unused layout while B adds a slide on it; A's is ordered first.
+    let da = edit(&mut a, |d| {
+        Arc::make_mut(&mut d.masters[0]).layouts.remove(free);
+    })
+    .unwrap();
+    let nb = edit(&mut b, |d| {
+        let id = deckcraft_model::SlideId(d.alloc_id().unwrap());
+        d.slides.push(Arc::new(deckcraft_model::Slide { id, layout: free_id, ..Default::default() }));
+    })
+    .unwrap();
+    let (aid, bid) = (a.id(), b.id());
+    send(&mut s, aid, vec![da], &mut [&mut a, &mut b]);
+    send(&mut s, bid, vec![nb], &mut [&mut a, &mut b]);
+    assert!(matches!(b.take_notices().as_slice(), [Notice::Rejected { reason, .. }] if reason.contains("layout")));
+    assert!(s.document().validate().is_empty());
+    // Deleting a layout slides use is refused.
+    let used_at = s.document().masters[0].layouts.iter().position(|l| used.contains(&l.id.0)).unwrap();
+    let du = edit(&mut a, |d| {
+        Arc::make_mut(&mut d.masters[0]).layouts.remove(used_at);
+    })
+    .unwrap();
+    send(&mut s, aid, vec![du], &mut [&mut a, &mut b]);
+    assert!(matches!(a.take_notices().as_slice(), [Notice::Rejected { reason, .. }] if reason.contains("layout")));
+    assert_eq!(a.view(), s.replica());
+}
+
+#[test]
+fn a_commenter_may_comment_and_nothing_else() {
+    let mut s = Server::new(base(), "tok", Limits::default()).unwrap();
+    let mut c = join_as(&mut s, Access::Comment);
+    let cid = c.id();
+    let si = s.document().slides.iter().position(|x| !x.comments.is_empty()).unwrap();
+    let add = edit(&mut c, |d| {
+        Arc::make_mut(&mut d.slides[si]).comments.push(deckcraft_model::Comment { text: "Looks good".into(), ..Default::default() })
+    })
+    .unwrap();
+    send(&mut s, cid, vec![add], &mut [&mut c]);
+    assert!(s.document().slides[si].comments.iter().any(|x| x.text == "Looks good"));
+    let fill = edit(&mut c, |d| Arc::make_mut(&mut d.slides[0]).shapes[0].fill = Some(red())).unwrap();
+    send(&mut s, cid, vec![fill], &mut [&mut c]);
+    assert!(matches!(c.take_notices().as_slice(), [Notice::Rejected { reason, .. }] if reason == crate::COMMENT_ONLY));
+    assert_eq!(c.view(), s.replica());
+}
+
+#[test]
+fn a_restored_state_with_its_journal_replayed_is_the_live_server() {
+    let mut sim = Sim::new(base(), 3, 77, 6).unwrap();
+    sim.server.journaling(true);
+    let mut saved = None;
+    for round in 0..40 {
+        if round == 15 {
+            saved = Some(sim.server.state().unwrap());
+            sim.server.take_journal();
+        }
+        let i = sim.rng().below(3);
+        let mut d = (**sim.document(i).unwrap()).clone();
+        let mut rng = Rng::new(sim.rng().next_u64());
+        random_edit(&mut d, &mut rng);
+        sim.edit(i, &Arc::new(d)).unwrap();
+        for _ in 0..sim.rng().below(3) {
+            sim.step(&NoRecompute).unwrap();
+        }
+    }
+    sim.settle(&NoRecompute, 100_000).unwrap();
+    let mut r = Server::restore(saved.unwrap(), "secret", Limits::default()).unwrap();
+    for j in sim.server.take_journal() {
+        r.replay(j).unwrap();
+    }
+    assert_eq!((r.seq(), r.replica()), (sim.server.seq(), sim.server.replica()));
+    assert_eq!(r.state().unwrap().issued, sim.server.state().unwrap().issued);
+}
+
+#[test]
+fn a_file_with_a_shape_id_used_twice_on_a_slide_is_made_unique() {
+    let mut doc = base();
+    let s = Arc::make_mut(&mut doc.slides[0]);
+    let dup = s.shapes[0].id;
+    s.shapes.push(rect(dup, 9.0, 9.0));
+    let r = Replica::new(doc).unwrap();
+    let mut ids = BTreeSet::new();
+    deckcraft_model::walk(&r.document().slides[0].shapes, &mut |x, _| assert!(ids.insert(x.id), "id {} twice", x.id));
+    assert!(r.document().validate().is_empty());
+    assert_eq!(Replica::from_snapshot(r.snapshot().unwrap()).unwrap(), r);
+}
+
+#[test]
+fn two_people_editing_different_shapes_of_one_layout_both_stay() {
+    let mut doc = base();
+    let m = Arc::make_mut(&mut doc.masters[0]);
+    let l = &mut m.layouts[0];
+    if l.shapes.len() < 2 {
+        l.shapes.push(rect(ShapeId(9001), 0.0, 0.0));
+        l.shapes.push(rect(ShapeId(9002), 9.0, 0.0));
+    }
+    let mut s = Server::new(doc, "tok", Limits::default()).unwrap();
+    let (mut a, mut b) = (join(&mut s), join(&mut s));
+    let ea = edit(&mut a, |d| Arc::make_mut(&mut d.masters[0]).layouts[0].shapes[0].fill = Some(red())).unwrap();
+    let eb = edit(&mut b, |d| Arc::make_mut(&mut d.masters[0]).layouts[0].shapes[1].name = "Theirs".into()).unwrap();
+    let (aid, bid) = (a.id(), b.id());
+    send(&mut s, aid, vec![ea], &mut [&mut a, &mut b]);
+    send(&mut s, bid, vec![eb], &mut [&mut a, &mut b]);
+    let l = &s.document().masters[0].layouts[0];
+    assert_eq!((l.shapes[0].fill.clone(), l.shapes[1].name.as_str()), (Some(red()), "Theirs"));
+    assert_eq!(a.view(), s.replica());
+    assert_eq!(b.view(), s.replica());
+}
+
+#[test]
+fn a_deck_that_doesnt_read_back_cant_be_shared() {
+    let mut doc = base();
+    Arc::make_mut(&mut doc.slides[0]).shapes[0].xfrm = Some(deckcraft_model::Xfrm::new(f64::NAN, 0.0, 1.0, 1.0));
+    assert!(Server::new(doc, "", Limits::default()).is_err());
 }

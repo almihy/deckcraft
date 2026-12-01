@@ -385,8 +385,9 @@ impl Replica {
     /// Start syncing `doc`: every object gets a position key in its current order and every entry
     /// an id. Ids used twice where they must be unique (shapes within an owner; slides, layouts,
     /// masters, media) are made unique first. The result is what a snapshot of it gives, so it
-    /// equals every copy built from that snapshot.
-    pub fn new(mut doc: Presentation) -> Replica {
+    /// equals every copy built from that snapshot. A deck that doesn't read back from its own
+    /// snapshot (a box with coordinates out of range, say) can't be shared: that is the error.
+    pub fn new(mut doc: Presentation) -> Result<Replica, Error> {
         unique_ids(&mut doc);
         let mut r = Replica { doc: Arc::new(doc), pos: Arc::default(), ids: Arc::default() };
         let mut lists = vec![List::Masters, List::Slides, List::Sections, List::Media];
@@ -437,13 +438,9 @@ impl Replica {
         r.pos = Arc::new(pos);
         // What every client builds from the snapshot (fields that don't read back as written
         // are made the same here).
-        match r.snapshot().and_then(Replica::from_snapshot) {
-            Ok(mut s) => {
-                s.document_mut().next_id = r.doc.next_id;
-                s
-            }
-            Err(_) => r,
-        }
+        let mut s = Replica::from_snapshot(r.snapshot()?)?;
+        s.document_mut().next_id = r.doc.next_id;
+        Ok(s)
     }
 
     pub(crate) fn from_parts(doc: Arc<Presentation>, pos: Positions, ids: BTreeMap<List, Vec<u32>>) -> Replica {

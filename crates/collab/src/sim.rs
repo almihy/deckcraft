@@ -113,7 +113,7 @@ impl Sim {
 
     /// [`new`](Self::new) with the server's limits (e.g. a short log of batches).
     pub fn with_limits(doc: Presentation, n: usize, seed: u64, max_delay: u64, limits: Limits) -> Result<Sim, Error> {
-        let server = Server::new(doc, "secret", limits);
+        let server = Server::new(doc, "secret", limits)?;
         let mut sim = Sim {
             states: vec![server.replica().clone()],
             server,

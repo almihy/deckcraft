@@ -35,6 +35,8 @@ struct Net {
     now: u64,
     max_delay: u64,
     refused: usize,
+    /// Follow-up batches (derived data repaired) sent.
+    followups: usize,
 }
 
 impl Net {
@@ -44,7 +46,7 @@ impl Net {
 
     fn with(people: usize, snapshot_undo: bool, seed: u64, max_delay: u64) -> Net {
         let mut n = Net {
-            server: Server::new(sample(), "", Limits::default()),
+            server: Server::new(sample(), "", Limits::default()).unwrap(),
             peers: vec![],
             ids: vec![],
             online: vec![],
@@ -55,6 +57,7 @@ impl Net {
             now: 0,
             max_delay,
             refused: 0,
+            followups: 0,
         };
         for _ in 0..people {
             n.join(snapshot_undo);
@@ -127,6 +130,10 @@ impl Net {
         if dir == 0 {
             let (_, bytes) = self.up[i].pop_front().unwrap();
             let msg: ClientMsg = message::decode(&bytes, usize::MAX).unwrap();
+            if let ClientMsg::Changes { batch_id, .. } = &msg {
+                let kind = self.peers[i].collab().and_then(|l| l.client.as_ref()).and_then(|c| c.batch_kind(*batch_id));
+                self.followups += usize::from(kind == Some(deckcraft_collab::BatchKind::FollowUp));
+            }
             let out = match msg {
                 ClientMsg::Hello(h) => {
                     let (id, out) = self.server.join(h).unwrap();
@@ -540,7 +547,7 @@ fn random_command(n: &mut Net, i: usize, rng: &mut Rng) {
     let coord = |rng: &mut Rng| rng.below(800) as f64;
     let comments = doc.slides.get(si).map_or(0, |s| s.comments.len());
     let anims = doc.slides.get(si).map_or(0, |s| s.animations.len());
-    let (id, p): (&str, Value) = match rng.below(24) {
+    let (id, p): (&str, Value) = match rng.below(26) {
         0 | 1 => (
             "shape.insert",
             json!({"preset": if rng.chance(0.5) { "rect" } else { "ellipse" }, "rect": [coord(rng), coord(rng), 50 + rng.below(200), 50 + rng.below(100)]}),
@@ -573,6 +580,24 @@ fn random_command(n: &mut Net, i: usize, rng: &mut Rng) {
         }
         22 => ("edit.undo", json!({})),
         23 => ("edit.redo", json!({})),
+        24 => {
+            // Slide Master view: a layout added, renamed or deleted, or a shape on the master.
+            let layouts = doc.masters.first().map_or(1, |m| m.layouts.len().max(1));
+            let k = rng.below(layouts);
+            let (cmd, p) = match rng.below(4) {
+                0 => ("master.insertLayout", json!({"name": format!("L{}", rng.below(99))})),
+                1 => ("master.renameLayout", json!({"name": format!("R{}", rng.below(99)), "master": 0, "layout": k})),
+                2 => ("master.deleteLayout", json!({"master": 0, "layout": k})),
+                _ => {
+                    n.peers[i].doc_mut().unwrap().selection.target = Target::Master { master: 0 };
+                    ("shape.insert", json!({"preset": "ellipse", "rect": [coord(rng), coord(rng), 30, 30]}))
+                }
+            };
+            let _ = n.peers[i].execute(cmd, &p);
+            n.peers[i].doc_mut().unwrap().selection = crate::Selection::default();
+            n.pump(i);
+            return;
+        }
         _ => ("text.edit", json!({"id": pick(rng)})),
     };
     let _ = n.peers[i].execute(id, &p);
@@ -609,6 +634,8 @@ fn random_session(seed: u64, people: usize, rounds: usize, drops: bool) -> usize
     n.settle();
     n.agree();
     invariants(n.server.document(), seed);
+    // Repairs settle: they don't answer each other.
+    assert!(n.followups <= rounds, "seed {seed}: {} follow-ups for {rounds} rounds", n.followups);
     n.refused
 }
 
@@ -669,7 +696,7 @@ fn many_random_sessions_converge() {
 #[test]
 #[ignore = "reads a file outside the repository"]
 fn ids_in_a_real_pptx() {
-    let bytes = std::fs::read("G:/Software Development/deckcraft/trial-web/01_standard_business.pptx").unwrap();
+    let bytes = crate::io::read_file("G:/Software Development/deckcraft/trial-web/01_standard_business.pptx").unwrap();
     let p = deckcraft_pptx::import(&bytes).unwrap();
     let (mut max, mut high, mut all) = (0u32, 0, 0);
     p.each_id(&mut |id| {
@@ -680,6 +707,56 @@ fn ids_in_a_real_pptx() {
         }
     });
     println!("ids: {all}, highest {max}, at or above 2^20: {high}, next_id {}", p.next_id);
-    let s = Server::new(p, "", Limits::default());
+    let s = Server::new(p, "", Limits::default()).unwrap();
     println!("objects {}", s.replica().object_count());
+}
+
+#[test]
+fn a_connector_follows_both_ends_moved_at_once() {
+    let mut n = Net::new(2, false);
+    let a = id_of(&n.run(0, "shape.insert", json!({"preset": "rect", "rect": [100, 100, 100, 100]})));
+    let b = id_of(&n.run(0, "shape.insert", json!({"preset": "rect", "rect": [500, 300, 100, 100]})));
+    n.run(0, "shape.connect", json!({"from": a, "to": b}));
+    n.settle();
+    // At the same moment A moves one end's shape and B the other's.
+    n.run(0, "shape.setBounds", json!({"x": 50, "y": 400, "w": 100, "h": 100, "ids": [a]}));
+    n.run(1, "shape.setBounds", json!({"x": 700, "y": 50, "w": 100, "h": 100, "ids": [b]}));
+    n.settle();
+    n.agree();
+    // The connector sits where rerouting it would put it.
+    let doc = n.doc(0).clone();
+    let mut again = doc.clone();
+    crate::connect::reroute(&mut again, &crate::Selection::default());
+    assert_eq!(again.slides[0].shapes, doc.slides[0].shapes, "the connector didn't follow both moves");
+}
+
+#[test]
+fn leaving_the_session_goes_back_to_the_decks_own_ids_and_undo() {
+    let mut n = Net::new(2, false);
+    n.run(0, "shape.insert", json!({"preset": "rect", "rect": [100, 100, 100, 100]}));
+    n.settle();
+    n.peers[0].collab_end();
+    assert!(n.peers[0].collab().is_none());
+    assert_eq!(n.peers[0].doc().unwrap().doc.id_space.space(), None);
+    let mut top = 0;
+    n.peers[0].doc().unwrap().doc.each_id(&mut |i| top = top.max(i));
+    let x = id_of(&n.peers[0].execute("shape.insert", &json!({"preset": "rect", "rect": [10, 10, 10, 10]})).unwrap());
+    assert!(x > top, "the deck's own counter, above every id in use");
+    n.peers[0].execute("edit.undo", &json!({})).unwrap();
+    assert!(n.peers[0].doc().unwrap().doc.slides[0].shape(ShapeId(x)).is_none(), "the engine's own undo works again");
+}
+
+#[test]
+fn undo_in_another_open_deck_leaves_the_live_one_alone() {
+    let mut n = Net::new(2, false);
+    let x = id_of(&n.run(0, "shape.insert", json!({"preset": "rect", "rect": [100, 100, 100, 100]})));
+    n.settle();
+    let live = n.peers[0].doc().unwrap().doc.clone();
+    n.peers[0].execute("file.new", &json!({})).unwrap();
+    n.peers[0].execute("shape.insert", &json!({"preset": "rect", "rect": [1, 1, 10, 10]})).unwrap();
+    n.peers[0].execute("edit.undo", &json!({})).unwrap();
+    n.settle();
+    assert!(n.shape(1, x).is_some(), "the live deck's shape stays for the others");
+    let st = n.peers[0].docs.iter().find(|d| Arc::ptr_eq(&d.doc, &live) || d.doc.slides.first().is_some_and(|s| s.shape(ShapeId(x)).is_some()));
+    assert!(st.is_some(), "and in the live deck");
 }

@@ -25,6 +25,11 @@ list (author, source, license) is in ATTRIBUTION.md.
   WenKai Lite 1.530 under OFL-1.1; its OFL text ships with release packages, and the exact font
   and licence files are retained in craft-fonts with the LXGW Reserved Font Names. That face is
   not in the web payload.
+- The live-editing core in crates/collab (fractional positions, change sets, the session server, the
+  client with per-user undo, the messages and the simulation) is ported from FigCraft,
+  https://github.com/storytold/figcraft (commit e5cc653bfc5161b82c9ef312f56876cf2c87af9e,
+  crates/collab), Copyright (c) 2026 ArtCraft Team and the FigCraft contributors, MIT OR
+  Apache-2.0; the files were changed for DeckCraft's model (each says how).
 - Lucide icon paths embedded in crates/engine/src/icon_data.rs (Insert › Icons), release 1.56.0,
   commit 440a1e1dfb1e712505308da46bead3c28b1f1398, https://github.com/lucide-icons/lucide.
   ISC License, Copyright (c) 2026 Lucide Icons and Contributors. Icons Lucide derives from Feather

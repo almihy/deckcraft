@@ -154,9 +154,11 @@ fn reason(e: &Error) -> String {
 }
 
 impl Server {
-    /// A session for `doc`. Joining requires `token` (empty: no token).
-    pub fn new(doc: Presentation, token: impl Into<String>, limits: Limits) -> Server {
-        Server::with_replica(Replica::new(doc), token, limits)
+    /// A session for `doc`. [`join`](Self::join) requires `token` (empty: no token); a session
+    /// server that signs people in itself calls [`join_as`](Self::join_as). Fails for a deck that
+    /// can't be shared (see [`Replica::new`]).
+    pub fn new(doc: Presentation, token: impl Into<String>, limits: Limits) -> Result<Server, Error> {
+        Ok(Server::with_replica(Replica::new(doc)?, token, limits))
     }
 
     fn with_replica(state: Replica, token: impl Into<String>, limits: Limits) -> Server {
@@ -314,20 +316,21 @@ impl Server {
         (1..=MAX_ID_SPACE).find(|s| !used.contains(s) && !self.issued.contains_key(s))
     }
 
-    /// A client joins with `hello`, as an editor.
+    /// A client joins with `hello`, as an editor, if its token is the session's.
     pub fn join(&mut self, hello: Hello) -> Result<(u32, Vec<Outgoing>), ServerMsg> {
+        if !same_secret(&hello.token, &self.token) {
+            return Err(ServerMsg::Refused { reason: "wrong session token".into() });
+        }
         self.join_as(hello, Access::Edit)
     }
 
-    /// [`join`](Self::join) with what the client may do (from its sign-in): every batch of a
-    /// viewer is refused, and every batch of a commenter that changes more than comments.
+    /// A client the caller has signed in joins with what it may do: every batch of a viewer is
+    /// refused, and every batch of a commenter that changes more than comments. The hello's token
+    /// is the caller's to check (a person's own sign-in, not the session's).
     pub fn join_as(&mut self, hello: Hello, access: Access) -> Result<(u32, Vec<Outgoing>), ServerMsg> {
         let refuse = |reason: &str| ServerMsg::Refused { reason: reason.to_string() };
         if hello.protocol != PROTOCOL {
             return Err(refuse(&format!("protocol {} isn't supported (this server speaks {PROTOCOL})", hello.protocol)));
-        }
-        if !same_secret(&hello.token, &self.token) {
-            return Err(refuse("wrong session token"));
         }
         let viewer = access == Access::View;
         let resume = hello.resume.filter(|r| {

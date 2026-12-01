@@ -2,8 +2,9 @@
 //!
 //! After FigCraft's `crates/collab/src/diff.rs` (MIT OR Apache-2.0); `keys_for`, `respace` and
 //! `increasing_run` are its own. Slides and masters an edit didn't touch are the same `Arc`
-//! before and after, so they are skipped without looking inside and the cost follows the size of
-//! the edit.
+//! before and after, so they are skipped without looking inside; the position table and the ids
+//! in use are still copied whole (about 2 ms for one fill on a deck of 8,700 objects, measured by
+//! `diff_cost_on_a_large_deck`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -363,10 +364,13 @@ fn fields_diff(obj: Obj, a: Option<Map<String, Value>>, b: Option<Map<String, Va
 }
 
 /// New keys for the objects `objs` (in their new order) whose `old` key no longer fits: the
-/// longest run of old keys that is still increasing is kept, the rest get keys between their kept
-/// neighbours. Falls back to re-spacing every object when keys would get long. (FigCraft's.)
+/// longest run of old places that is still increasing is kept, the rest get keys between their
+/// kept neighbours. Falls back to re-spacing every object when keys would get long, or when a gap
+/// lies between two equal keys (left by simultaneous inserts). (FigCraft's, but for the ties:
+/// lists are ordered by key and then object, so equal keys in object order are in order.)
 fn keys_for(objs: &[Obj], olds: &[Option<&str>]) -> Result<Vec<(Obj, String)>, Error> {
-    let kept = increasing_run(olds);
+    let places: Vec<Option<(&str, Obj)>> = objs.iter().zip(olds).map(|(o, k)| k.map(|k| (k, *o))).collect();
+    let kept = increasing_run(&places);
     let mut out = Vec::new();
     let mut i = 0;
     let mut prev: Option<&str> = None;
@@ -381,12 +385,20 @@ fn keys_for(objs: &[Obj], olds: &[Option<&str>]) -> Result<Vec<(Obj, String)>, E
             i += 1;
         }
         let next = if i < objs.len() { olds.get(i).copied().flatten() } else { None };
+        if let (Some(p), Some(n)) = (prev, next)
+            && p >= n
+        {
+            return respace(objs, olds);
+        }
         let keys = frac::n_between(prev, next, i - start).map_err(|e| Error::Invalid(e.to_string()))?;
         if keys.iter().any(|k| k.len() > KEY_RESPACE_LEN) {
             return respace(objs, olds);
         }
         out.extend(objs.get(start..i).unwrap_or_default().iter().copied().zip(keys));
     }
+    // An object whose new key is the one it had hasn't moved: no change for it.
+    let old: BTreeMap<Obj, Option<&str>> = objs.iter().copied().zip(olds.iter().copied()).collect();
+    out.retain(|(o, k)| old.get(o).copied().flatten() != Some(k.as_str()));
     Ok(out)
 }
 
@@ -396,8 +408,8 @@ fn respace(objs: &[Obj], olds: &[Option<&str>]) -> Result<Vec<(Obj, String)>, Er
     Ok(objs.iter().zip(olds).zip(keys).filter(|((_, o), k)| **o != Some(k.as_str())).map(|((c, _), k)| (*c, k)).collect())
 }
 
-/// Which entries form a longest strictly increasing subsequence of the present keys.
-fn increasing_run(keys: &[Option<&str>]) -> Vec<bool> {
+/// Which entries form a longest strictly increasing subsequence of the present places.
+fn increasing_run<T: PartialOrd + Copy>(keys: &[Option<T>]) -> Vec<bool> {
     // Patience sorting: `tails[l]` is the index ending the best run of length l + 1.
     let mut tails: Vec<usize> = Vec::new();
     let mut prev: Vec<Option<usize>> = vec![None; keys.len()];
