@@ -2393,6 +2393,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ctrlc"
+version = "3.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11247e6c4f83c2b15748f4873805483deaa2bbc855e773817c07a9f987f55c62"
+dependencies = [
+ "dispatch2",
+ "nix",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "cursor-icon"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2693,6 +2704,26 @@ dependencies = [
  "skrifa 0.47.0",
  "vello_common",
  "vello_cpu",
+]
+
+[[package]]
+name = "deckcraft-server"
+version = "0.20.0"
+dependencies = [
+ "base64 0.22.1",
+ "ctrlc",
+ "deckcraft-collab",
+ "deckcraft-collab-net",
+ "deckcraft-format",
+ "deckcraft-model",
+ "hmac",
+ "httparse",
+ "log",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tungstenite",
+ "ureq",
 ]
 
 [[package]]

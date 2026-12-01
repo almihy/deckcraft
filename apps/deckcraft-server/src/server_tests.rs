@@ -1,0 +1,278 @@
+//! The server end to end in one process: people signed in by token over real sockets (the
+//! native client), a picture travelling by hash through the server's media endpoint, roles,
+//! versions saved on the last leave with who edited, and a crash (the hub dropped without
+//! stopping) losing nothing: the journal brings the session back and people resume into it.
+
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, sync_channel};
+use std::time::{Duration, Instant};
+
+use deckcraft_collab::message::{self, ClientMsg, Hello, ServerMsg};
+use deckcraft_collab::{Client, MediaBytes, NoRecompute, Presentation};
+use deckcraft_collab_net::{Config as NetConfig, DirStore, HttpStore, MediaStore, NativeLink, Peer, State};
+use deckcraft_model::{Shape, ShapeId, Xfrm};
+
+use crate::config::{Config, Limits};
+use crate::hub::{Hub, HubIn, Out};
+use crate::storage::{DirStorage, Storage};
+use crate::token::{self, Claims};
+
+const SECRET: &[u8] = b"a test secret of some length";
+
+fn dir(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("deckcraft-server-test-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+fn config(data: &std::path::Path) -> Config {
+    Config {
+        listen: "127.0.0.1:0".into(),
+        secret: SECRET.to_vec(),
+        data: data.to_path_buf(),
+        storage: Arc::new(DirStorage::new(data.join("decks")).unwrap()),
+        media: Arc::new(DirStore::new(data.join("media")).unwrap()),
+        serve_media: true,
+        save_every: Duration::from_secs(300),
+        linger: Duration::from_secs(120),
+        allow_origin: "*".into(),
+        limits: Limits::default(),
+    }
+}
+
+fn token(deck: &str, sub: &str, name: &str, role: &str) -> String {
+    token::sign(&Claims { deck: deck.into(), sub: sub.into(), name: name.into(), role: role.into(), exp: token::now_secs() + 600 }, SECRET).unwrap()
+}
+
+/// A participant as the engine holds one: the core client, its queue and its pictures.
+struct Person {
+    token: String,
+    client: Option<Client>,
+    media: MediaBytes,
+    out: Vec<ClientMsg>,
+    refused: Option<String>,
+}
+
+impl Person {
+    fn new(token: String) -> Person {
+        Person { token, client: None, media: MediaBytes::new(), out: vec![], refused: None }
+    }
+
+    fn edit(&mut self, f: impl FnOnce(&mut Presentation)) {
+        let c = self.client.as_mut().unwrap();
+        let mut d = (**c.document()).clone();
+        f(&mut d);
+        self.out.extend(c.edit(&Arc::new(d)).unwrap());
+    }
+
+    fn doc(&self) -> &Presentation {
+        self.client.as_ref().unwrap().document()
+    }
+}
+
+impl Peer for Person {
+    fn connected(&mut self) {
+        let hello = Hello::new(&self.token, "");
+        self.out = vec![match self.client.as_mut() {
+            Some(c) => c.reconnect(hello),
+            None => ClientMsg::Hello(hello),
+        }];
+    }
+    fn dropped(&mut self) {
+        self.out.clear();
+        if let Some(c) = self.client.as_mut() {
+            c.disconnect();
+        }
+    }
+    fn receive(&mut self, msg: ServerMsg) {
+        match (self.client.as_mut(), msg) {
+            (_, ServerMsg::Refused { reason }) => self.refused = Some(reason),
+            (None, w @ ServerMsg::Welcome { .. }) => self.client = Some(Client::join_with(w, self.media.clone()).unwrap()),
+            (Some(c), m) => self.out.extend(c.receive(m, &NoRecompute).unwrap_or_default()),
+            _ => {}
+        }
+    }
+    fn outgoing(&mut self) -> Vec<ClientMsg> {
+        std::mem::take(&mut self.out)
+    }
+    fn media(&self, hash: &str) -> Option<Arc<Vec<u8>>> {
+        self.media.get(hash)
+    }
+    fn missing_media(&self) -> Vec<String> {
+        self.client.as_ref().map(Client::missing_media).unwrap_or_default()
+    }
+    fn media_arrived(&mut self, hash: &str, bytes: Arc<Vec<u8>>) -> bool {
+        self.client.as_mut().is_some_and(|c| c.media_arrived(hash, bytes).unwrap_or(false))
+    }
+}
+
+/// Pump `links` until `done` or a timeout.
+fn until(links: &mut [(&mut NativeLink, &mut Person)], what: &str, mut done: impl FnMut(&[(&mut NativeLink, &mut Person)]) -> bool) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while !done(links) {
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        for (l, p) in links.iter_mut() {
+            l.wait(*p, Duration::from_millis(5));
+        }
+    }
+}
+
+fn rect(d: &mut Presentation, x: f64) -> ShapeId {
+    let id = ShapeId(d.alloc_id().unwrap());
+    Arc::make_mut(&mut d.slides[0]).shapes.push(Shape { id, xfrm: Some(Xfrm::new(x, 0.0, 10.0, 10.0)), ..Default::default() });
+    id
+}
+
+#[test]
+fn two_people_edit_one_deck_over_sockets_a_picture_travels_by_hash_and_the_last_leave_saves_a_version() {
+    let data = dir("e2e");
+    let running = crate::serve(config(&data)).unwrap();
+    let url = format!("ws://{}/live", running.addr);
+    let media_base = format!("http://{}", running.addr);
+    let (ta, tb) = (token("deck-1", "p-a", "Ada", "edit"), token("deck-1", "p-b", "Bo", "edit"));
+    let store_a: Arc<dyn MediaStore> = Arc::new(HttpStore::new(&media_base, &ta));
+    let store_b: Arc<dyn MediaStore> = Arc::new(HttpStore::new(&media_base, &tb));
+    let (mut a, mut b) = (Person::new(ta), Person::new(tb));
+    let mut la = NativeLink::connect(&url, store_a, NetConfig::default());
+    let mut lb = NativeLink::connect(&url, store_b, NetConfig::default());
+    until(&mut [(&mut la, &mut a), (&mut lb, &mut b)], "both welcomed", |l| {
+        l.iter().all(|(x, p)| x.status().state == State::Live && p.client.is_some())
+    });
+    until(&mut [(&mut la, &mut a), (&mut lb, &mut b)], "both listed", |l| l.iter().all(|(x, _)| x.status().people.len() == 2));
+    let names: Vec<String> = la.status().people.iter().map(|p| p.name.clone()).collect();
+    assert!(names.contains(&"Ada".to_string()) && names.contains(&"Bo".to_string()), "names from the tokens: {names:?}");
+
+    // A adds a shape and a picture; B sees both, the picture once fetched.
+    let png: Vec<u8> = (0..20_000u32).map(|i| (i * 31 % 253) as u8).collect();
+    let h = deckcraft_collab::media::hash(&png);
+    let id = {
+        let mut id = ShapeId(0);
+        a.edit(|d| {
+            id = rect(d, 10.0);
+            d.add_media("p.png", "image/png", png.clone());
+        });
+        id
+    };
+    until(&mut [(&mut la, &mut a), (&mut lb, &mut b)], "the picture at B", |l| {
+        let b = &l[1].1;
+        b.doc().slides[0].shape(id).is_some() && b.doc().media.iter().any(|m| *m.data == png)
+    });
+    assert!(DirStore::new(data.join("media")).unwrap().has(&h).unwrap(), "uploaded to the server's store");
+
+    // B moves it; A sees the move.
+    b.edit(|d| {
+        let s = Arc::make_mut(&mut d.slides[0]);
+        if let Some(x) = s.shapes.iter_mut().find(|x| x.id == id) {
+            x.xfrm = Some(Xfrm::new(200.0, 50.0, 10.0, 10.0));
+        }
+    });
+    until(&mut [(&mut la, &mut a), (&mut lb, &mut b)], "the move at A", |l| {
+        l[0].1.doc().slides[0].shape(id).and_then(|s| s.xfrm).is_some_and(|x| x.x == 200.0)
+    });
+
+    // A viewer is let in but can't change anything; a bad token isn't let in.
+    let mut v = Person::new(token("deck-1", "p-v", "Vi", "view"));
+    let mut lv = NativeLink::connect(&url, Arc::new(HttpStore::new(&media_base, &v.token.clone())), NetConfig::default());
+    until(&mut [(&mut lv, &mut v)], "the viewer in", |l| l[0].1.client.is_some());
+    let mut x = Person::new("not.a.token".into());
+    let mut lx = NativeLink::connect(&url, Arc::new(HttpStore::new(&media_base, "")), NetConfig::default());
+    until(&mut [(&mut lx, &mut x)], "the refusal", |l| l[0].0.status().state == State::Refused);
+    assert!(x.refused.is_some());
+
+    // Everyone leaves: a version with the picture and who edited it.
+    for l in [&mut la, &mut lb, &mut lv] {
+        l.close();
+    }
+    let storage = DirStorage::new(data.join("decks")).unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    while storage.versions("deck-1").is_empty() {
+        assert!(Instant::now() < end, "no version saved");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (file, who) = storage.versions("deck-1").remove(0);
+    let saved = deckcraft_format::load(&std::fs::read(file).unwrap()).unwrap();
+    assert!(saved.media.iter().any(|m| *m.data == png), "the version has the picture's bytes");
+    assert!(saved.slides[0].shape(id).is_some());
+    let ids: Vec<&str> = who.iter().map(|e| e.id.as_str()).collect();
+    assert!(ids.contains(&"p-a") && ids.contains(&"p-b") && !ids.contains(&"p-v"), "editors: {ids:?}");
+    assert!(storage.load("deck-1").unwrap().is_some());
+    running.stop();
+}
+
+/// A connection straight into the hub.
+struct Line {
+    conn: u64,
+    rx: Receiver<Out>,
+}
+
+impl Line {
+    fn join(hub: &mut Hub, conn: u64, hello: Hello, claims: Claims) -> Line {
+        let (tx, rx) = sync_channel(1024);
+        hub.handle(HubIn::Join { conn, hello, claims, out: tx });
+        Line { conn, rx }
+    }
+
+    fn messages(&self) -> Vec<ServerMsg> {
+        self.rx.try_iter().filter_map(|o| if let Out::Msg(b) = o { message::decode(&b, usize::MAX).ok() } else { None }).collect()
+    }
+}
+
+fn claims(sub: &str) -> Claims {
+    Claims { deck: "deck-2".into(), sub: sub.into(), name: sub.into(), role: "edit".into(), exp: token::now_secs() + 600 }
+}
+
+#[test]
+fn a_crash_loses_nothing_the_journal_brings_the_session_back_and_people_resume() {
+    let data = dir("crash");
+    let mut hub = Hub::new(config(&data));
+    let line = Line::join(&mut hub, 1, Hello::new("", ""), claims("p-a"));
+    let welcome = line.messages().into_iter().find(|m| matches!(m, ServerMsg::Welcome { .. })).unwrap();
+    let mut a = Client::join(welcome).unwrap();
+    let mut ids = vec![];
+    for i in 0..5 {
+        let mut d = (**a.document()).clone();
+        ids.push(rect(&mut d, f64::from(i) * 20.0));
+        let msg = a.edit(&Arc::new(d)).unwrap().unwrap();
+        hub.handle(HubIn::Msg { conn: line.conn, msg });
+        for m in line.messages() {
+            a.receive(m, &NoRecompute).unwrap();
+        }
+    }
+    assert_eq!(a.pending(), 0);
+    let seq = a.seq();
+    // The process dies: no stop, no version.
+    drop(hub);
+    assert!(DirStorage::new(data.join("decks")).unwrap().versions("deck-2").is_empty());
+    let mut hub = Hub::new(config(&data));
+    assert_eq!(hub.open_decks(), vec![("deck-2".to_string(), 0)], "restored from its journal");
+    // A comes back on a new connection and resumes: only what it missed (nothing) is sent.
+    a.disconnect();
+    let ClientMsg::Hello(hello) = a.reconnect(Hello::new("", "")) else { panic!("not a hello") };
+    let line = Line::join(&mut hub, 2, hello, claims("p-a"));
+    let msgs = line.messages();
+    let Some(ServerMsg::Welcome { seq: s, catch_up, client_id, .. }) = msgs.iter().find(|m| matches!(m, ServerMsg::Welcome { .. })).cloned() else {
+        panic!("no welcome")
+    };
+    assert_eq!(s, seq);
+    assert_eq!(client_id, a.id(), "the same client");
+    assert!(matches!(catch_up, deckcraft_collab::CatchUp::Delta(ref d) if d.is_empty()));
+    for m in msgs {
+        a.receive(m, &NoRecompute).unwrap();
+    }
+    for id in &ids {
+        assert!(a.document().slides[0].shape(*id).is_some());
+    }
+    // Nobody comes back after another crash: the version is saved when the session closes.
+    drop(hub);
+    let mut cfg = config(&data);
+    cfg.linger = Duration::ZERO;
+    let mut hub = Hub::new(cfg);
+    hub.housekeeping(Instant::now() + Duration::from_secs(1));
+    assert!(hub.open_decks().is_empty());
+    let storage = DirStorage::new(data.join("decks")).unwrap();
+    let v = storage.versions("deck-2");
+    assert_eq!(v.len(), 1);
+    let saved = deckcraft_format::load(&std::fs::read(&v[0].0).unwrap()).unwrap();
+    assert_eq!(saved.slides[0].shapes.len(), Presentation::default().slides[0].shapes.len() + 5);
+    assert_eq!(v[0].1.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["p-a"]);
+}

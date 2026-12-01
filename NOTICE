@@ -30,6 +30,11 @@ list (author, source, license) is in ATTRIBUTION.md.
   https://github.com/storytold/figcraft (commit e5cc653bfc5161b82c9ef312f56876cf2c87af9e,
   crates/collab), Copyright (c) 2026 ArtCraft Team and the FigCraft contributors, MIT OR
   Apache-2.0; the files were changed for DeckCraft's model (each says how).
+- The live-editing transport in crates/collab-net and the session server in apps/deckcraft-server
+  are adapted from FigCraft's crates/collab-net and apps/figcraft-server (same repository and
+  commit), Copyright (c) 2026 ArtCraft Team and the FigCraft contributors, MIT OR Apache-2.0; cut
+  to document sync, with media by content hash and token sign-in (each file says what it was
+  adapted from).
 - Lucide icon paths embedded in crates/engine/src/icon_data.rs (Insert › Icons), release 1.56.0,
   commit 440a1e1dfb1e712505308da46bead3c28b1f1398, https://github.com/lucide-icons/lucide.
   ISC License, Copyright (c) 2026 Lucide Icons and Contributors. Icons Lucide derives from Feather

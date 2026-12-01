@@ -1,0 +1,7 @@
+target
+target-*
+**/target
+proof
+.local
+.git
+plan
