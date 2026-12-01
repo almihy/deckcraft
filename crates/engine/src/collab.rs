@@ -400,7 +400,9 @@ impl Session {
         };
         match client.media_arrived(hash, bytes) {
             Ok(true) => {
-                let view = client.document().clone();
+                let ids: Vec<u32> =
+                    client.document().media.iter().filter(|m| client.view().media_hash(m.id.0).as_deref() == Some(hash)).map(|m| m.id.0).collect();
+                let view = with_new_holders(client.document(), &ids);
                 // Edits under way keep their document; the next sync shows the view.
                 if st.interaction.is_none() && st.composition.is_none() {
                     set_view(st, view);
@@ -534,6 +536,33 @@ impl Session {
             "people": live.people,
         })
     }
+}
+
+/// `doc` with the slides and masters that show media `ids` as new copies: what is drawn is cached
+/// by slide and master (an edit always makes a new one), and bytes arriving changes no slide. The
+/// next diff finds nothing to send.
+fn with_new_holders(doc: &Arc<Presentation>, ids: &[u32]) -> Arc<Presentation> {
+    fn mentions(v: &Value, ids: &[u32], depth: usize) -> bool {
+        match v {
+            Value::Number(n) => n.as_u64().is_some_and(|n| ids.iter().any(|i| u64::from(*i) == n)),
+            Value::Array(a) if depth < 256 => a.iter().any(|x| mentions(x, ids, depth + 1)),
+            Value::Object(o) if depth < 256 => o.values().any(|x| mentions(x, ids, depth + 1)),
+            _ => false,
+        }
+    }
+    let shows = |v: std::result::Result<Value, serde_json::Error>| v.is_ok_and(|v| mentions(&v, ids, 0));
+    let mut out = (**doc).clone();
+    for s in &mut out.slides {
+        if shows(serde_json::to_value(&**s)) {
+            *s = Arc::new((**s).clone());
+        }
+    }
+    for m in &mut out.masters {
+        if shows(serde_json::to_value(&**m)) {
+            *m = Arc::new((**m).clone());
+        }
+    }
+    Arc::new(out)
 }
 
 /// Show `doc` in place of the document: the selection stays on the same slide (by id), keeps

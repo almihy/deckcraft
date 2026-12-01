@@ -780,7 +780,10 @@ fn a_picture_inserted_by_one_appears_for_the_other_once_its_bytes_arrive() {
     assert_eq!(bytes_of(&n, 0), png.len());
     assert_eq!(bytes_of(&n, 1), 0, "B shows a placeholder until the bytes arrive");
     assert!(n.peers[1].collab_missing_media().contains(&h));
+    let slide = n.doc(1).slides[0].clone();
     assert!(n.peers[1].collab_media_arrived(&h, Arc::new(png.clone())));
+    // What is drawn is cached by slide: the slide showing the picture is a new copy.
+    assert!(!Arc::ptr_eq(&slide, &n.doc(1).slides[0]));
     assert_eq!(bytes_of(&n, 1), png.len());
     assert!(!n.peers[1].collab_missing_media().contains(&h));
     // Bytes arriving are no edit: nothing goes out, and both still agree.

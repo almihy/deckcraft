@@ -19,9 +19,12 @@ deckcraft-engine = { workspace = true }
 deckcraft-ui-egui = { workspace = true }
 egui = { workspace = true }
 log = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+deckcraft-collab-net = { workspace = true }
+web-time = "1"
 craft = { workspace = true, features = ["web-api", "web-host", "platform-browser"] }
 # `wgpu` pulls egui-wgpu's defaults: WebGPU plus the WebGL2 fallback.
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit"] }

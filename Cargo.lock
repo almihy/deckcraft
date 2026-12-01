@@ -2774,16 +2774,19 @@ name = "deckcraft-web"
 version = "0.20.0"
 dependencies = [
  "craft",
+ "deckcraft-collab-net",
  "deckcraft-engine",
  "deckcraft-ui-egui",
  "eframe",
  "egui",
  "js-sys",
  "log",
+ "serde",
  "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "web-time",
 ]
 
 [[package]]
