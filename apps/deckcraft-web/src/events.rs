@@ -25,6 +25,9 @@ pub struct View {
     /// pane's tab.
     pub pane: Option<String>,
     pub format_tab: String,
+    /// The slide on the canvas, [x, y, width, height] in the page's CSS pixels from the canvas's top left, for a host that
+    /// draws over it (its comments' pins); absent before the canvas is laid out.
+    pub slide: Option<[f64; 4]>,
 }
 
 /// The last reported selection, document and state.
@@ -164,6 +167,7 @@ fn state(session: &Session, view: &View) -> Value {
         "pane": view.pane,
         "formatTab": view.format_tab,
         "crop": active.and_then(|d| session.tool.cropping(d)),
+        "slide": view.slide.map(|r| r.map(|v| (v * 10.0).round() / 10.0)),
     })
 }
 
@@ -172,7 +176,7 @@ mod tests {
     use super::*;
 
     fn view() -> View {
-        View { zoom: 0.5, fit: true, pane: None, format_tab: String::new() }
+        View { zoom: 0.5, fit: true, pane: None, format_tab: String::new(), slide: None }
     }
 
     fn kinds(events: &[(&'static str, Value)]) -> Vec<&'static str> {
@@ -238,6 +242,17 @@ mod tests {
         let zoomed = watch.poll(&s, &View { zoom: 0.75, fit: false, ..view() });
         assert_eq!(kinds(&zoomed), [STATE]);
         assert_eq!(zoomed[0].1["fit"], false);
+    }
+
+    #[test]
+    fn where_the_slide_is_on_the_canvas_is_part_of_the_state() {
+        let s = Session::with_new();
+        let mut watch = Watch::default();
+        assert_eq!(watch.poll(&s, &view()).iter().find(|(k, _)| *k == STATE).map(|(_, v)| v["slide"].clone()), Some(Value::Null));
+        let scrolled = watch.poll(&s, &View { slide: Some([40.04, 12.0, 640.0, 360.0]), ..view() });
+        assert_eq!(kinds(&scrolled), [STATE], "a scroll or zoom sends the state alone");
+        assert_eq!(scrolled[0].1["slide"], json!([40.0, 12.0, 640.0, 360.0]));
+        assert!(watch.poll(&s, &View { slide: Some([40.0, 12.0, 640.0, 360.0]), ..view() }).is_empty(), "the same place again: nothing");
     }
 
     #[test]

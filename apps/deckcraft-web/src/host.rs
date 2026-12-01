@@ -128,8 +128,19 @@ impl Bridge {
     }
 
     /// After each frame: tell the host what changed in the selection, the document and the editor's state.
-    pub fn report_events(&self, app: &SlideApp) {
-        let view = View { zoom: app.canvas_scale(), fit: app.ui.zoom.is_none(), pane: app.ui.pane.clone(), format_tab: app.ui.format_tab.clone() };
+    /// `zoom_factor`: CSS pixels per egui point (the interface size the person chose), so the slide's place is the page's.
+    pub fn report_events(&self, app: &SlideApp, zoom_factor: f32) {
+        let k = f64::from(zoom_factor);
+        let slide = app.slide_rect().map(|r| {
+            [f64::from(r.min.x) * k, f64::from(r.min.y) * k, f64::from(r.width()) * k, f64::from(r.height()) * k]
+        });
+        let view = View {
+            zoom: app.canvas_scale(),
+            fit: app.ui.zoom.is_none(),
+            pane: app.ui.pane.clone(),
+            format_tab: app.ui.format_tab.clone(),
+            slide,
+        };
         let events = self.watch.borrow_mut().poll(&app.session, &view);
         for (kind, fields) in events {
             if let Err(error) = self.post_event(kind, &fields) {
