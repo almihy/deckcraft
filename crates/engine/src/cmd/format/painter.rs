@@ -115,6 +115,7 @@ pub(super) fn state(s: &mut Session, _p: &Value) -> Result<Value> {
     let pp = current_para(s);
     let st = s.doc()?;
     let family = crate::cmd::text::ctx_for(&st.doc, &st.selection).map(|c| resolve::font_family(&c, &r)).unwrap_or_default();
+    let text = text_state(st, &r);
     Ok(json!({
         "font": family,
         "fontRef": r.font,
@@ -131,7 +132,82 @@ pub(super) fn state(s: &mut Session, _p: &Value) -> Result<Value> {
         "lang": r.lang,
         "lineSpacing": serde_json::to_value(pp.line_spacing).unwrap_or_default(),
         "painter": s.painter.is_some(),
+        "color": text.as_ref().map(|t| t.color.clone()),
+        "highlight": text.as_ref().map(|t| t.highlight.clone()),
+        "characterSpacing": text.as_ref().map(|_| r.spacing.unwrap_or(0.0)),
+        "caps": text.as_ref().map(|_| serde_json::to_value(r.caps.unwrap_or(deckcraft_model::text::Caps::None)).unwrap_or_default()),
+        "spaceBefore": text.as_ref().map(|_| serde_json::to_value(pp.space_before).unwrap_or_default()),
+        "spaceAfter": text.as_ref().map(|_| serde_json::to_value(pp.space_after).unwrap_or_default()),
+        "bullet": text.as_ref().map(|_| bullet_state(pp.bullet.as_ref())),
+        "level": text.as_ref().map(|t| t.level),
+        "indentLeft": text.as_ref().map(|_| pp.margin_left.unwrap_or(0.0)),
+        "firstLineIndent": text.as_ref().map(|_| pp.indent.unwrap_or(0.0)),
+        "anchor": text.as_ref().map(|t| t.anchor),
+        "autofit": text.as_ref().map(|t| t.autofit),
     }))
+}
+
+/// What `format.state` reads from the text body itself, resolved through the shape, its layout and master.
+struct TextState {
+    color: Value,
+    highlight: Value,
+    level: u8,
+    anchor: &'static str,
+    /// `none`, `shrink` or `resize` as `format.autofit` takes them; null in a table cell, which has none.
+    autofit: Option<&'static str>,
+}
+
+/// The text the selection formats: the caret's paragraph, else the first paragraph of the first selected shape.
+/// `None` with no text to format (no selection, or a shape such as a picture with no text body).
+fn text_state(st: &crate::DocState, r: &RunProps) -> Option<TextState> {
+    let ctx = crate::cmd::text::ctx_for(&st.doc, &st.selection)?;
+    let (shape, para, cell) = match &st.selection.text {
+        Some(t) => {
+            let body = crate::cmd::text::body_of(st, t)?;
+            (st.shape(t.shape)?, body.paragraphs.get(t.caret.0)?, t.cell)
+        }
+        None => {
+            let sh = *st.selected_shapes().first()?;
+            (sh, sh.text.as_ref()?.paragraphs.first()?, None)
+        }
+    };
+    let rgba = resolve::text_color(&ctx, r);
+    let color = if rgba.a == 0 { json!("none") } else { json!(format!("#{}", rgba.hex())) };
+    let highlight = r.highlight.as_ref().map_or(Value::Null, |c| json!(format!("#{}", ctx.color(c, None).hex())));
+    let (anchor, autofit) = match (cell, &shape.kind) {
+        (Some((row, col)), deckcraft_model::ShapeKind::Table(table)) => {
+            (table.cell(row, col).and_then(|c| c.anchor).unwrap_or(deckcraft_model::text::Anchor::Top), None)
+        }
+        _ => {
+            let body = resolve::body(&ctx, shape);
+            let autofit = match body.autofit {
+                Some(deckcraft_model::text::AutoFit::Shrink { .. }) => "shrink",
+                Some(deckcraft_model::text::AutoFit::Shape) => "resize",
+                _ => "none",
+            };
+            (body.anchor.unwrap_or(deckcraft_model::text::Anchor::Top), Some(autofit))
+        }
+    };
+    use deckcraft_model::text::Anchor;
+    // The names `format.anchor` takes.
+    let anchor = match anchor {
+        Anchor::Top => "top",
+        Anchor::Middle => "middle",
+        Anchor::Bottom => "bottom",
+        Anchor::Justified => "justified",
+        Anchor::Distributed => "distributed",
+    };
+    Some(TextState { color, highlight, level: para.level, anchor, autofit })
+}
+
+/// The paragraph's bullet: `{type: none}`, `{type: char, char}`, `{type: number, scheme, startAt}` or `{type: picture}`.
+fn bullet_state(bullet: Option<&Bullet>) -> Value {
+    match bullet {
+        Some(Bullet::Char { char }) => json!({"type": "char", "char": char}),
+        Some(Bullet::AutoNum { scheme, start_at }) => json!({"type": "number", "scheme": scheme, "startAt": start_at}),
+        Some(Bullet::Picture { .. }) => json!({"type": "picture"}),
+        Some(Bullet::None) | None => json!({"type": "none"}),
+    }
 }
 
 /// Registers font bytes through the catalogue adapter shared by rendering and the picker.

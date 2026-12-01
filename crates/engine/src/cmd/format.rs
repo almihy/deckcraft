@@ -265,7 +265,7 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!(noundo "format.painter", "Format Painter", ["Home", "Clipboard"], Some("Cmd+Shift+C"), "{sticky?: bool, on?: bool}", painter_enabled, painter_pick),
         cmd!("format.painterApply", "Paste Formatting", [], Some("Cmd+Shift+V"), "{ids?}", has_text_or_shapes, painter_apply),
-        cmd!(query "format.state", "Formatting State", [], None, "{} → the effective formatting at the selection (font, size, bold, …)", has_doc, state),
+        cmd!(query "format.state", "Formatting State", [], None, "{} → the effective formatting at the selection (font, size, bold, …; with text to format also color, highlight, characterSpacing, caps, spaceBefore, spaceAfter, bullet: {type: none|char|number|picture, char?, scheme?, startAt?}, level, indentLeft, firstLineIndent, anchor: top|middle|bottom, autofit: none|shrink|resize)", has_doc, state),
     ]
 }
 
@@ -458,6 +458,27 @@ mod tests {
         assert!(props(&s).underline.is_none());
         s.execute("edit.deselect", &json!({})).unwrap();
         assert!(s.execute("format.fontDialog", &json!({"bold": true})).is_err());
+    }
+
+    #[test]
+    fn format_state_reads_colour_highlight_anchor_autofit_and_the_list_level() {
+        let mut s = Session::with_new();
+        assert!(s.execute("format.state", &json!({})).unwrap()["color"].is_null(), "nothing to format: no text colour");
+        let mut s = shape();
+        let before = s.execute("format.state", &json!({})).unwrap();
+        assert!(before["color"].as_str().is_some_and(|c| c.starts_with('#')), "{before}");
+        assert_eq!((before["highlight"].clone(), before["bullet"]["type"].clone()), (Value::Null, json!("none")));
+        s.execute("format.color", &json!({"color": "#123456"})).unwrap();
+        s.execute("format.highlight", &json!({"color": "#FFFF00"})).unwrap();
+        s.execute("format.anchor", &json!({"anchor": "bottom"})).unwrap();
+        s.execute("format.autofit", &json!({"mode": "shrink"})).unwrap();
+        s.execute("format.numbering", &json!({"on": true, "scheme": "romanUcPeriod"})).unwrap();
+        s.execute("format.indent", &json!({})).unwrap();
+        let after = s.execute("format.state", &json!({})).unwrap();
+        assert_eq!((after["color"].clone(), after["highlight"].clone()), (json!("#123456"), json!("#FFFF00")), "{after}");
+        assert_eq!((after["anchor"].clone(), after["autofit"].clone()), (json!("bottom"), json!("shrink")));
+        assert_eq!(after["bullet"]["scheme"], "romanUcPeriod");
+        assert!(after["level"].as_u64() > before["level"].as_u64(), "Increase List Level shows: {after}");
     }
 
     fn para(s: &Session) -> ParaProps {
