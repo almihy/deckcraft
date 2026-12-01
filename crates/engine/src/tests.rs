@@ -7755,3 +7755,12 @@ fn change_picture_can_keep_the_crop_and_inspect_says_it() {
     s.execute("picture.change", &json!({"ids": [id], "data": cmd::base64_encode(BATCH_PNG)})).unwrap();
     assert_eq!(crop(&s), [0.0; 4], "as PowerPoint's Change Picture by default");
 }
+
+#[test]
+fn document_inspect_gives_the_themes_colours() {
+    let mut s = session();
+    let v = s.execute("document.inspect", &json!({})).unwrap();
+    let colours = v["themeColors"].as_array().unwrap();
+    assert_eq!(colours.len(), 12);
+    assert!(colours.iter().all(|c| c.as_str().is_some_and(|c| c.starts_with('#') && c.len() == 7)));
+}

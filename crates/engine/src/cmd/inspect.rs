@@ -10,7 +10,7 @@ use crate::{Result, Session};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "document.inspect", "Inspect Presentation", [], None, "{} → slides with titles, layouts, shape counts; selection; size; theme", has_doc, document),
+        cmd!(query "document.inspect", "Inspect Presentation", [], None, "{} → slides with titles, layouts, shape counts; selection; size; theme, its fonts and its colours (themeColors, in slot order)", has_doc, document),
         cmd!(query "slide.inspect", "Inspect Slide", [], None, "{index?} → the slide's shapes with ids, kinds, boxes, text (and `overflow`: points its words run past the box), fills, a picture's `crop` [left, top, right, bottom] when it has one, animations, transition, notes (text, and notesBody with its formatting), tags", has_doc, slide),
         cmd!(query "slide.actions", "Inspect Slide Actions", [], None, "{index?} → {index, slideId, actions: [{owner, event, type, target, hyperlink}]}; lists shape click/hover actions and text-run links/hover actions (including table cells) without executing them", has_doc, actions),
         cmd!(query "shape.inspect", "Inspect Shape", [], None, "{id} → full shape JSON plus its effective box, its tags as {name: value}, and for a picture `picture` {brightness, contrast, sharpness, saturation, grayscale, recolor, transparentColor, transparency, crop, artistic, style} or for a table `table` {style, headerRow, totalRow, bandedRows, firstColumn, lastColumn, bandedColumns}", has_doc, shape),
@@ -40,6 +40,8 @@ fn document(s: &mut Session, _p: &Value) -> Result<Value> {
         "sections": d.sections.iter().map(|x| json!({"name": x.name, "slides": x.slides.len()})).collect::<Vec<_>>(),
         "theme": m.map(|m| m.theme.name.clone()),
         "fonts": m.map(|m| json!({"major": m.theme.fonts.major.latin, "minor": m.theme.fonts.minor.latin})),
+        // The theme's colours in their slots' order (dk1, lt1, dk2, lt2, accent1–6, hlink, folHlink), custom ones too.
+        "themeColors": m.map(|m| m.theme.colors.colors.iter().map(|c| format!("#{}", c.hex())).collect::<Vec<_>>()),
         "layouts": m.map(|m| m.layouts.iter().map(|l| json!({"id": l.id, "name": l.name})).collect::<Vec<_>>()),
         "selection": serde_json::to_value(&st.selection).unwrap_or_default(),
         "media": d.media.iter().map(|x| json!({"id": x.id, "name": x.name, "type": x.content_type, "bytes": x.data.len()})).collect::<Vec<_>>(),
