@@ -466,7 +466,8 @@ impl Hub {
         let Some(c) = self.conns.get(&conn) else { return };
         let (deck, client) = (c.deck.clone(), c.client);
         let Some(d) = self.decks.get_mut(&deck) else { return };
-        let store = self.cfg.media_for(&deck);
+        // Only a batch may ask the media store anything.
+        let store = if matches!(msg, ClientMsg::Changes { .. }) { self.cfg.media_for(&deck) } else { self.cfg.media.clone() };
         let mut gate = DeckGate { persist: &mut d.persist, media: &mut d.media, store: &*store, local: self.cfg.serve_media };
         let outs = d.server.receive_with(client, msg, &mut gate);
         for o in &outs {
@@ -601,8 +602,9 @@ impl Hub {
                 continue;
             }
             let mut p = Persist::new(&root, &deck);
-            if p.age(now).is_some_and(|age| age >= self.cfg.keep) {
-                // Nothing is lost: a session is unloaded only after its version is saved.
+            // A session holding edits no version has (a crash, then a long stop) stays.
+            let holds = |p: &Persist| p.load().map_or(true, |l| l.is_some_and(|(s, lines)| unsaved(&s, &lines)));
+            if p.age(now).is_some_and(|age| age >= self.cfg.keep) && !holds(&p) {
                 p.remove();
                 log::info!("event=expired deck={deck}");
             }

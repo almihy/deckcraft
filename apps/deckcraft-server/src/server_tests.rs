@@ -247,7 +247,10 @@ fn a_crash_loses_nothing_the_journal_brings_the_session_back_and_people_resume()
     // The process dies: no stop, no version.
     drop(hub);
     assert!(DirStorage::new(data.join("decks")).unwrap().versions("deck-2").is_empty());
-    let mut hub = Hub::new(config(&data));
+    // Even with sessions kept no time at all, one holding unsaved edits isn't removed.
+    let mut keep_none = config(&data);
+    keep_none.keep = Duration::ZERO;
+    let mut hub = Hub::new(keep_none);
     assert_eq!(hub.open_decks(), vec![("deck-2".to_string(), 0)], "restored from its journal");
     // A comes back on a new connection and resumes: only what it missed (nothing) is sent.
     a.disconnect();
@@ -553,17 +556,23 @@ fn the_servers_requests_to_an_outside_media_store_name_the_deck() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut buf = [0u8; 4096];
-        let n = s.read(&mut buf).unwrap_or(0);
-        s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-        String::from_utf8_lossy(&buf[..n]).to_string()
+        let mut seen = vec![];
+        for _ in 0..2 {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            seen.push(String::from_utf8_lossy(&buf[..n]).to_string());
+        }
+        seen
     });
     let mut cfg = config(&dir("outside-media"));
     cfg.media_http = Some(Arc::new(HttpStore::new(&base, "service-token")));
     let h = deckcraft_collab::media::hash(b"a picture");
     assert_eq!(cfg.media_for("deck-m").get(&h).unwrap(), None);
+    assert!(!cfg.media_for("deck-m").has(&h).unwrap());
     let seen = server.join().unwrap();
-    assert!(seen.starts_with(&format!("GET /media/{h}?deck=deck-m ")), "{seen}");
+    assert!(seen[0].starts_with(&format!("GET /media/{h}?deck=deck-m ")), "{}", seen[0]);
+    assert!(seen[1].starts_with(&format!("HEAD /media/{h}?deck=deck-m ")), "asked without fetching: {}", seen[1]);
 }

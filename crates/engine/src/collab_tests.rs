@@ -826,9 +826,15 @@ fn each_sees_where_the_other_is_slide_selection_pointer_and_text_caret() {
     let people = &n.peers[1].collab().unwrap().people;
     assert!(people.iter().all(|p| deckcraft_collab::PEOPLE.contains(&p.color.as_str())));
     assert!(people[0].color != people[1].color);
+    assert!(!n.peers[0].collab().unwrap().presence.is_empty(), "A sees B");
     n.disconnect(0);
     n.settle();
     assert!(n.peers[1].collab().unwrap().presence.is_empty());
+    assert!(n.peers[0].collab().unwrap().presence.is_empty(), "offline, A shows nobody where they were");
+    // Back: everyone's presence again.
+    n.reconnect(0);
+    n.settle();
+    assert!(!n.peers[0].collab().unwrap().presence.is_empty());
 }
 
 #[test]

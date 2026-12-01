@@ -514,6 +514,8 @@ impl Session {
         // server didn't get.
         live.outbox.clear();
         live.inbox.clear();
+        // Where the others were is stale until the server says again after the welcome.
+        live.presence.clear();
         if let Some(c) = live.client.as_mut() {
             c.disconnect();
         }

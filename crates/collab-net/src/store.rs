@@ -203,6 +203,17 @@ impl MediaStore for HttpStore {
             s => Err(format!("uploading media {h}: the store answered {s}")),
         }
     }
+
+    /// `HEAD {base}/media/{sha256}`: whether the store has it, without fetching the bytes.
+    fn has(&self, h: &str) -> Result<bool, String> {
+        check(h, None)?;
+        let r = self.agent.head(&self.url(h)).header("Authorization", &self.auth()).call().map_err(|e| format!("can't ask for media {h}: {e}"))?;
+        match r.status().as_u16() {
+            200..=299 => Ok(true),
+            404 => Ok(false),
+            s => Err(format!("asking for media {h}: the store answered {s}")),
+        }
+    }
 }
 
 #[cfg(test)]
