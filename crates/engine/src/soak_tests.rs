@@ -91,6 +91,8 @@ fn soak(seed: u64, steps: usize) {
     let mut r = Rng(seed | 1);
     let mut log: VecDeque<String> = VecDeque::new();
     let mut edits = 0usize;
+    // Steps that ran a command able to edit: a read (`query`) never does, so it doesn't count against the soak.
+    let mut tries = 0usize;
     for step in 0..steps {
         let id = *r.pick(&ids).unwrap();
         let p = params(&mut r, &s);
@@ -100,6 +102,9 @@ fn soak(seed: u64, steps: usize) {
         }
         let before = doc(&s);
         let undoable = command_specs().iter().any(|c| c.id == id && c.undoable);
+        if command_specs().iter().any(|c| c.id == id && c.journal) {
+            tries += 1;
+        }
         let res = s.execute(id, &p);
         if let Err(EngineError::Internal(..)) = &res {
             panic!("command panicked (caught by the guard): {res:?}; seed {seed} step {step}; {id} {p}");
@@ -139,7 +144,7 @@ fn soak(seed: u64, steps: usize) {
         }
     }
     // The soak must really edit, not just bounce off disabled commands.
-    assert!(edits * 10 >= steps, "only {edits} of {steps} steps changed the document; seed {seed}");
+    assert!(edits * 10 >= tries, "only {edits} of {tries} steps that could edit changed the document ({steps} steps); seed {seed}");
     eprintln!("soak seed {seed}: {edits} of {steps} steps edited");
 }
 

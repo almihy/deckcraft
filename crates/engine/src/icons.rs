@@ -65,7 +65,7 @@ pub fn svg(icon: &Icon, size: f64, color: &str) -> String {
     let stroke = if icon.stroke.is_finite() && icon.stroke > 0.0 { icon.stroke } else { 2.0 };
     let paths: String = icon.d.split(" | ").map(str::trim).filter(|d| !d.is_empty()).map(|d| format!("<path d=\"{d}\"/>")).collect();
     format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{size}\" height=\"{size}\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"{color}\"          stroke-width=\"{}\" stroke-linecap=\"round\" stroke-linejoin=\"round\">{paths}</svg>",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{size}\" height=\"{size}\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"{color}\" stroke-width=\"{}\" stroke-linecap=\"round\" stroke-linejoin=\"round\">{paths}</svg>",
         num(stroke)
     )
 }
