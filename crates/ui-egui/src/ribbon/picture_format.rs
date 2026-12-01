@@ -201,6 +201,9 @@ pub(crate) fn picture_format(app: &mut SlideApp, row: &mut RibbonRow<'_>) {
             .popup(PopupKind::Menu)
             .show(ui);
         Menu::new("Crop").opened_by(&opener.response, Trigger::Click).show(ui, |ui, cx| {
+            if MenuItem::command(CommandRef::with_params("picture.cropMode", json!({"on": true}))).label("Crop").show(ui).ran {
+                cx.request_close();
+            }
             MenuItem::heading("Crop to Shape").show(ui);
             if let Some(preset) = shapes_gallery(ui, cx) {
                 let _ = app.run("shape.change", json!({"preset": preset}));

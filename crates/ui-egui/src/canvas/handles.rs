@@ -57,6 +57,12 @@ pub(crate) fn show(app: &mut SlideApp, ui: &mut egui::Ui, space: &CanvasSpace) {
         }
         let Some((_, control)) = selection_box(st, sh) else { continue };
         control.id(ui.scope_id().with(("selection", *id))).show_at(ui, space.view.rect);
+        if app.session.tool.cropping(st) == Some(sh.id)
+            && let deckcraft_model::ShapeKind::Picture { fill } = &sh.kind
+        {
+            paint_crop(ui, space, &x, fill.crop);
+            continue;
+        }
         if !sh.locked {
             let geometry = deckcraft_render::shape_geometry(sh, x.w, x.h);
             let mut points: Vec<Point> = geometry.handles.iter().map(|h| a * h.pos).collect();
@@ -85,6 +91,34 @@ pub(crate) fn show(app: &mut SlideApp, ui: &mut egui::Ui, space: &CanvasSpace) {
                 let points = BoxState::from_rect(*cell).quad.map(|p| space.view.to_screen(frame.affine * p));
                 draw.fill(&PaintShape::Polygon(points.to_vec()), draw.role(|c| c.state.text_selection));
             }
+        }
+    });
+}
+
+/// Crop mode: the whole picture's outline, and crop bars along the crop box's corners and edges over its handles.
+fn paint_crop(ui: &mut egui::Ui, space: &CanvasSpace, x: &deckcraft_geom::Xfrm, crop: [f64; 4]) {
+    let a = x.affine();
+    let to = |px: f64, py: f64| space.view.to_screen(a * Point::new(px, py));
+    let [l, t, r, b] = crop;
+    let (kept_w, kept_h) = (1.0 - l - r, 1.0 - t - b);
+    space.paint_overlay(ui, |draw, _| {
+        let line = draw.role(|c| c.overlay.line);
+        if kept_w > 1e-6 && kept_h > 1e-6 {
+            let (pw, ph) = (x.w / kept_w, x.h / kept_h);
+            let (x0, y0) = (-l * pw, -t * ph);
+            let outline = vec![to(x0, y0), to(x0 + pw, y0), to(x0 + pw, y0 + ph), to(x0, y0 + ph)];
+            draw.stroke(&PaintShape::Polygon(outline), StrokeWidth::Thin, line);
+        }
+        let (p0, px, py) = (to(0.0, 0.0), to(x.w, 0.0), to(0.0, x.h));
+        let (ex, ey) = ((px - p0).normalized(), (py - p0).normalized());
+        let len = 14.0_f32.min((px - p0).length() / 3.0).min((py - p0).length() / 3.0);
+        let corners = [(to(0.0, 0.0), ex, ey), (to(x.w, 0.0), -ex, ey), (to(x.w, x.h), -ex, -ey), (to(0.0, x.h), ex, -ey)];
+        for (at, along, down) in corners {
+            draw.stroke(&PaintShape::Path(vec![at + along * len, at, at + down * len]), StrokeWidth::Heavy, line);
+        }
+        let edges = [(to(x.w / 2.0, 0.0), ex), (to(x.w, x.h / 2.0), ey), (to(x.w / 2.0, x.h), ex), (to(0.0, x.h / 2.0), ey)];
+        for (at, along) in edges {
+            draw.stroke(&PaintShape::Path(vec![at - along * (len / 2.0), at + along * (len / 2.0)]), StrokeWidth::Heavy, line);
         }
     });
 }
