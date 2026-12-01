@@ -52,6 +52,8 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 # The binary form of live-editing messages (deckcraft-collab).
 postcard = { version = "1", default-features = false, features = ["alloc"] }
+# Content hashes of media in live editing (deckcraft-collab) and session tokens (deckcraft-server).
+sha2 = "0.10"
 log = "0.4"
 proptest = "1"
 rayon = "1"

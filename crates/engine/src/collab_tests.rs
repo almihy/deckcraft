@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use deckcraft_collab::sim::Rng;
 use deckcraft_collab::{ClientMsg, Hello, Limits, Outgoing, Server, message};
-use deckcraft_model::{Presentation, ShapeId};
+use deckcraft_model::{Presentation, ShapeId, ShapeKind};
 use serde_json::{Value, json};
 
 use crate::{Session, Target};
@@ -759,4 +759,32 @@ fn undo_in_another_open_deck_leaves_the_live_one_alone() {
     assert!(n.shape(1, x).is_some(), "the live deck's shape stays for the others");
     let st = n.peers[0].docs.iter().find(|d| Arc::ptr_eq(&d.doc, &live) || d.doc.slides.first().is_some_and(|s| s.shape(ShapeId(x)).is_some()));
     assert!(st.is_some(), "and in the live deck");
+}
+
+#[test]
+fn a_picture_inserted_by_one_appears_for_the_other_once_its_bytes_arrive() {
+    let mut n = Net::new(2, false);
+    let mut png = vec![];
+    let img = image::RgbaImage::from_fn(24, 16, |x, y| image::Rgba([x as u8 * 9, y as u8 * 13, 90, 255]));
+    image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let id = id_of(&n.run(0, "insert.picture", json!({"data": crate::cmd::base64_encode(&png), "name": "p.png"})));
+    let h = deckcraft_collab::media::hash(&png);
+    // What A uploads before the batch goes: the bytes are at hand under their hash.
+    assert_eq!(n.peers[0].collab_media(&h).as_deref(), Some(&png));
+    n.settle();
+    n.agree();
+    let bytes_of = |n: &Net, who: usize| {
+        let ShapeKind::Picture { fill } = &n.shape(who, id).unwrap().kind else { panic!("not a picture") };
+        n.doc(who).media(fill.media).map(|m| m.data.len()).unwrap_or(0)
+    };
+    assert_eq!(bytes_of(&n, 0), png.len());
+    assert_eq!(bytes_of(&n, 1), 0, "B shows a placeholder until the bytes arrive");
+    assert!(n.peers[1].collab_missing_media().contains(&h));
+    assert!(n.peers[1].collab_media_arrived(&h, Arc::new(png.clone())));
+    assert_eq!(bytes_of(&n, 1), png.len());
+    assert!(!n.peers[1].collab_missing_media().contains(&h));
+    // Bytes arriving are no edit: nothing goes out, and both still agree.
+    assert!(n.peers[1].collab_sync_bytes().is_empty());
+    n.settle();
+    n.agree();
 }

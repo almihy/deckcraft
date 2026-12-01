@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 pub use deckcraft_collab::{ClientMsg, Hello, ServerMsg};
 
-use deckcraft_collab::{Client, Notice, Obj, Owner, Recompute, message};
+use deckcraft_collab::{Client, MediaBytes, Notice, Obj, Owner, Recompute, media, message};
 use deckcraft_model::{Presentation, Shape, ShapeKind, Xfrm};
 use serde_json::{Value, json};
 
@@ -52,6 +52,9 @@ pub struct Live {
     pub broken: Option<String>,
     /// Things to tell the user (refused edits…), until the host takes them.
     pub notices: Vec<String>,
+    /// The pictures' (and other media's) bytes at hand, by content hash: what the host uploads
+    /// before sending a batch that uses them, and where what it fetches goes.
+    pub media: MediaBytes,
 }
 
 /// The engine's derived data, recomputed over what a batch touched: the box of every group
@@ -240,7 +243,13 @@ impl Session {
     /// Join the active document to a live session: the host connects and sends the hello that
     /// the next [`Session::collab_sync_msgs`] returns, then passes the server's messages in.
     pub fn collab_begin(&mut self, hello: Hello, snapshot_undo: bool) -> Result<()> {
-        let uid = self.doc()?.uid;
+        let st = self.doc()?;
+        let uid = st.uid;
+        // The pictures already here needn't be fetched again.
+        let media = MediaBytes::new();
+        for m in st.doc.media.iter().filter(|m| !m.data.is_empty()) {
+            media.insert(&media::hash(&m.data), m.data.clone());
+        }
         self.collab = Some(Box::new(Live {
             client: None,
             uid,
@@ -252,6 +261,7 @@ impl Session {
             unreadable: 0,
             broken: None,
             notices: vec![],
+            media,
         }));
         Ok(())
     }
@@ -354,6 +364,43 @@ impl Session {
         live.broken = None;
     }
 
+    /// The content hashes of pictures (and other media) the deck shows without their bytes: the
+    /// host fetches them from the media store and hands them to
+    /// [`Session::collab_media_arrived`].
+    pub fn collab_missing_media(&self) -> Vec<String> {
+        self.collab.as_deref().and_then(|l| l.client.as_ref()).map(Client::missing_media).unwrap_or_default()
+    }
+
+    /// The bytes with content hash `hash`, if this session has them (to upload before sending a
+    /// batch that uses them: [`deckcraft_collab::media::hashes_in`]).
+    pub fn collab_media(&self, hash: &str) -> Option<Arc<Vec<u8>>> {
+        self.collab.as_deref()?.media.get(hash)
+    }
+
+    /// Bytes fetched for `hash` arrived: the pictures showing a placeholder show them (not an edit,
+    /// nothing is sent). False when they aren't what the hash names, or nothing was waiting.
+    pub fn collab_media_arrived(&mut self, hash: &str, bytes: Arc<Vec<u8>>) -> bool {
+        let Some((live, st)) = self.live_doc() else { return false };
+        let Some(client) = live.client.as_mut() else {
+            return live.media.insert_checked(hash, bytes);
+        };
+        match client.media_arrived(hash, bytes) {
+            Ok(true) => {
+                let view = client.document().clone();
+                // Edits under way keep their document; the next sync shows the view.
+                if st.interaction.is_none() && st.composition.is_none() {
+                    set_view(st, view);
+                }
+                true
+            }
+            Ok(false) => false,
+            Err(e) => {
+                log::warn!("collab: {e}");
+                false
+            }
+        }
+    }
+
     /// What the user should hear about (refused edits, work lost to a restarted session).
     pub fn collab_take_notices(&mut self) -> Vec<String> {
         self.collab.as_deref_mut().map(|l| std::mem::take(&mut l.notices)).unwrap_or_default()
@@ -394,7 +441,7 @@ impl Session {
         let Some((live, st)) = self.live_doc() else { return };
         let before = live.client.as_ref().map(|c| c.document().clone());
         match (live.client.as_mut(), msg) {
-            (None, w @ ServerMsg::Welcome { .. }) => match Client::join(w) {
+            (None, w @ ServerMsg::Welcome { .. }) => match Client::join_with(w, live.media.clone()) {
                 Ok(c) => {
                     live.client = Some(c);
                     // The history from before the session holds documents the others never had.
@@ -469,6 +516,7 @@ impl Session {
             "unreadable": live.unreadable,
             "broken": live.broken,
             "snapshotUndo": live.snapshot_undo,
+            "missingMedia": c.map(|c| c.missing_media().len()),
         })
     }
 }

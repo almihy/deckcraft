@@ -38,9 +38,10 @@ pub fn diff(from: &Replica, to: &Arc<Presentation>) -> Result<Diff, Error> {
     let (a, b) = (from.document(), &**to);
     let (holders, old_holders) = holders(from, a, b);
     let top = top_lists(a, b);
+    let top_media = top.contains(&List::Media);
     // Entry ids first: the edited presentation's lists of objects follow from them.
     let ids = entry_ids(from, b, &holders, top.contains(&List::Sections));
-    let out = Replica::from_parts(to.clone(), from.positions().clone(), ids);
+    let out = Replica::from_parts(to.clone(), from.positions().clone(), ids, from);
     // The lists to look at, in the edited presentation and in `from`.
     let mut lists = top.clone();
     let mut old_lists = top;
@@ -53,7 +54,11 @@ pub fn diff(from: &Replica, to: &Arc<Presentation>) -> Result<Diff, Error> {
     let (remade, forced) = remade(from, &out, &lists);
     let mut placed = place(from, &out, &lists, &forced)?;
     let removed = removed(from, &out, &old_lists, &mut placed.pos);
-    let out = Replica::from_parts(to.clone(), std::mem::take(&mut placed.pos), out.entry_ids().clone());
+    let mut out = Replica::from_parts(to.clone(), std::mem::take(&mut placed.pos), out.entry_ids().clone(), from);
+    if top_media {
+        // New pictures: their hashes noted and their bytes kept (to upload before the batch goes).
+        out.adopt_media();
+    }
     let changes = emit(from, &out, &holders, placed, &remade, &removed)?;
     Ok(Diff { changes, replica: out })
 }

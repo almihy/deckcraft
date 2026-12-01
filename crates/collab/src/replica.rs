@@ -18,6 +18,7 @@ use serde_json::{Map, Value};
 use crate::Error;
 use crate::change::{Change, Json, Obj, Owner, Target};
 use crate::frac;
+use crate::media::{EMPTY_HASH, HASH, MediaBytes, is_hash};
 
 /// Fractional position keys by object.
 pub type Positions = BTreeMap<Obj, String>;
@@ -34,8 +35,6 @@ const SLIDE_SKIP: &[&str] = &["id", "shapes", "comments", "animations"];
 const MASTER_SKIP: &[&str] = &["id", "shapes", "layouts"];
 const LAYOUT_SKIP: &[&str] = &["id", "shapes"];
 const ID_ONLY: &[&str] = &["id"];
-/// A media item's bytes travel as this pseudo-property (hex).
-const BYTES: &str = "bytes";
 
 /// A list objects sit in, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -141,20 +140,33 @@ pub struct Replica {
     pos: Arc<Positions>,
     /// Entry ids in list order: each slide's comments and animations, and the sections.
     ids: Arc<BTreeMap<List, Vec<u32>>>,
+    /// The content hash of each media item, by id (an item whose bytes haven't arrived has empty
+    /// data; its hash is only here).
+    hashes: Arc<BTreeMap<u32, String>>,
+    /// The bytes this replica (and every replica it shares them with) has, by hash.
+    bytes: MediaBytes,
 }
 
 impl PartialEq for Replica {
-    /// The id counter outside a session isn't synced.
+    /// The id counter outside a session isn't synced, and media compare by hash (whether their
+    /// bytes have arrived isn't synced either).
     fn eq(&self, other: &Self) -> bool {
         if self.pos != other.pos || self.ids != other.ids {
             return false;
         }
-        if self.doc.next_id == other.doc.next_id {
-            return self.doc == other.doc;
+        let hashes = |r: &Replica| r.doc.media.iter().map(|m| r.hash_of(m)).collect::<Vec<String>>();
+        if self.doc.media.len() != other.doc.media.len() || hashes(self) != hashes(other) {
+            return false;
         }
-        let mut a = (*self.doc).clone();
-        a.next_id = other.doc.next_id;
-        a == *other.doc
+        let bare = |r: &Replica| {
+            let mut d = (*r.doc).clone();
+            d.next_id = 0;
+            for m in &mut d.media {
+                m.data = Arc::default();
+            }
+            d
+        };
+        bare(self) == bare(other)
     }
 }
 
@@ -175,25 +187,6 @@ fn without(mut m: Map<String, Value>, skip: &[&str]) -> Map<String, Value> {
 
 fn read<T: DeserializeOwned>(m: Map<String, Value>, what: &str) -> Result<T, Error> {
     serde_json::from_value(Value::Object(m)).map_err(|e| Error::Invalid(format!("{what}: {e}")))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    const D: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push(char::from(D[usize::from(b >> 4)]));
-        s.push(char::from(D[usize::from(b & 15)]));
-    }
-    s
-}
-
-fn unhex(s: &str) -> Option<Vec<u8>> {
-    let b = s.as_bytes();
-    if !b.len().is_multiple_of(2) {
-        return None;
-    }
-    let v = |c: u8| (c as char).to_digit(16);
-    b.chunks(2).map(|p| Some((v(*p.first()?)? * 16 + v(*p.get(1)?)?) as u8)).collect()
 }
 
 /// The deck without the lists synced as objects.
@@ -240,9 +233,10 @@ pub(crate) fn shape_fields(s: &Shape) -> Map<String, Value> {
     without(fields_of(&bare), ID_ONLY)
 }
 
-pub(crate) fn media_fields(m: &MediaItem) -> Map<String, Value> {
+/// A media item's fields: its bytes as their content hash `hash`.
+pub(crate) fn media_fields(m: &MediaItem, hash: String) -> Map<String, Value> {
     let mut f = without(fields_of(m), ID_ONLY);
-    f.insert(BYTES.to_string(), Value::String(hex(&m.data)));
+    f.insert(HASH.to_string(), Value::String(hash));
     f
 }
 
@@ -389,7 +383,8 @@ impl Replica {
     /// snapshot (a box with coordinates out of range, say) can't be shared: that is the error.
     pub fn new(mut doc: Presentation) -> Result<Replica, Error> {
         unique_ids(&mut doc);
-        let mut r = Replica { doc: Arc::new(doc), pos: Arc::default(), ids: Arc::default() };
+        let mut r = Replica { doc: Arc::new(doc), pos: Arc::default(), ids: Arc::default(), hashes: Arc::default(), bytes: MediaBytes::new() };
+        r.adopt_media();
         let mut lists = vec![List::Masters, List::Slides, List::Sections, List::Media];
         for m in &r.doc.masters {
             lists.push(List::Layouts(m.id.0));
@@ -438,13 +433,88 @@ impl Replica {
         r.pos = Arc::new(pos);
         // What every client builds from the snapshot (fields that don't read back as written
         // are made the same here).
-        let mut s = Replica::from_snapshot(r.snapshot()?)?;
+        let mut s = Replica::from_snapshot_with(r.snapshot()?, r.bytes.clone())?;
         s.document_mut().next_id = r.doc.next_id;
         Ok(s)
     }
 
-    pub(crate) fn from_parts(doc: Arc<Presentation>, pos: Positions, ids: BTreeMap<List, Vec<u32>>) -> Replica {
-        Replica { doc, pos: Arc::new(pos), ids: Arc::new(ids) }
+    /// `doc` as the edited version of `like` (its media hashes and bytes carried over).
+    pub(crate) fn from_parts(doc: Arc<Presentation>, pos: Positions, ids: BTreeMap<List, Vec<u32>>, like: &Replica) -> Replica {
+        Replica { doc, pos: Arc::new(pos), ids: Arc::new(ids), hashes: like.hashes.clone(), bytes: like.bytes.clone() }
+    }
+
+    /// The bytes this replica has, by content hash (shared with its clones).
+    pub fn media_bytes(&self) -> &MediaBytes {
+        &self.bytes
+    }
+
+    /// The content hash of a media item of this replica's presentation. Bytes this replica keeps
+    /// (or none) have the hash noted for the item; others (an edit put them there) are hashed.
+    pub(crate) fn hash_of(&self, m: &MediaItem) -> String {
+        if let Some(h) = self.hashes.get(&m.id.0)
+            && (m.data.is_empty() || self.bytes.get(h).is_some_and(|b| Arc::ptr_eq(&b, &m.data)))
+        {
+            return h.clone();
+        }
+        if m.data.is_empty() { EMPTY_HASH.to_string() } else { crate::media::hash(&m.data) }
+    }
+
+    /// The content hash of media item `id`.
+    pub fn media_hash(&self, id: u32) -> Option<String> {
+        self.doc.media.iter().find(|m| m.id.0 == id).map(|m| self.hash_of(m))
+    }
+
+    /// Note the hash of every media item and keep the bytes of those that have them (after an
+    /// edit put new media in the presentation). Items keep their bytes as they are.
+    pub(crate) fn adopt_media(&mut self) {
+        let mut hashes = BTreeMap::new();
+        for m in &self.doc.media {
+            let h = self.hash_of(m);
+            if !m.data.is_empty() && !self.bytes.contains(&h) {
+                self.bytes.insert(&h, m.data.clone());
+            }
+            hashes.insert(m.id.0, h);
+        }
+        if *self.hashes != hashes {
+            self.hashes = Arc::new(hashes);
+        }
+    }
+
+    /// Put in the bytes that have arrived (in [`media_bytes`](Self::media_bytes)) for media items
+    /// still without theirs. Not an edit: nothing to send. Returns whether any arrived.
+    pub fn fill_media(&mut self) -> bool {
+        let due: Vec<(usize, Arc<Vec<u8>>)> = (self.doc.media.iter().enumerate())
+            .filter(|(_, m)| m.data.is_empty())
+            .filter_map(|(i, m)| {
+                let h = self.hashes.get(&m.id.0)?;
+                (h != EMPTY_HASH).then(|| self.bytes.get(h)).flatten().map(|b| (i, b))
+            })
+            .collect();
+        if due.is_empty() {
+            return false;
+        }
+        let d = Arc::make_mut(&mut self.doc);
+        for (i, b) in due {
+            if let Some(m) = d.media.get_mut(i) {
+                m.data = b;
+            }
+        }
+        true
+    }
+
+    /// The content hashes of media items whose bytes this replica lacks.
+    pub fn missing_media(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for m in self.doc.media.iter().filter(|m| m.data.is_empty()) {
+            if let Some(h) = self.hashes.get(&m.id.0)
+                && h != EMPTY_HASH
+                && !self.bytes.contains(h)
+                && !out.contains(h)
+            {
+                out.push(h.clone());
+            }
+        }
+        out
     }
 
     /// The presentation.
@@ -570,7 +640,10 @@ impl Replica {
             Obj::Layout(l) => layout_fields(layout_of(d, l)?.1),
             Obj::Slide(s) => slide_fields(d.slides.iter().find(|x| x.id.0 == s)?),
             Obj::Shape(o, id) => shape_fields(locate(owner_shapes(d, o)?, id, None, 0)?.1),
-            Obj::Media(m) => media_fields(d.media.iter().find(|x| x.id.0 == m)?),
+            Obj::Media(m) => {
+                let item = d.media.iter().find(|x| x.id.0 == m)?;
+                media_fields(item, self.hash_of(item))
+            }
             Obj::Comment(..) | Obj::Anim(..) | Obj::Section(_) => {
                 let (list, idx) = self.entry_at(obj)?;
                 match list {
@@ -628,8 +701,13 @@ impl Replica {
     }
 
     /// Rebuild a replica from a [`snapshot`](Self::snapshot) (strictly: a snapshot that doesn't
-    /// apply is refused).
+    /// apply is refused). Media bytes aren't in a snapshot: its media items wait for theirs.
     pub fn from_snapshot(changes: Vec<Change>) -> Result<Replica, Error> {
+        Replica::from_snapshot_with(changes, MediaBytes::new())
+    }
+
+    /// [`from_snapshot`](Self::from_snapshot), with the media bytes already at hand (shared).
+    pub fn from_snapshot_with(changes: Vec<Change>, bytes: MediaBytes) -> Result<Replica, Error> {
         let mut deck = Map::new();
         let mut rest = Vec::with_capacity(changes.len());
         for c in changes {
@@ -642,7 +720,7 @@ impl Replica {
         }
         let doc: Presentation = read(deck, "the deck")?;
         check_deck(&doc)?;
-        let mut r = Replica { doc: Arc::new(deck_only(&doc)), pos: Arc::default(), ids: Arc::default() };
+        let mut r = Replica { doc: Arc::new(deck_only(&doc)), pos: Arc::default(), ids: Arc::default(), hashes: Arc::default(), bytes };
         r.apply(&rest, Mode::Strict)?;
         Ok(r)
     }
@@ -677,9 +755,12 @@ impl Replica {
                     Value::Object(m) => m.clone(),
                     _ => return Err(Error::Invalid(format!("{obj:?}: not an object"))),
                 };
-                let item = make(*obj, m)?;
+                let (item, hash) = self.make_item(*obj, m, None)?;
                 let at = self.index_for(list, *obj, pos);
                 self.put(list, at, *obj, item)?;
+                if let (Obj::Media(id), Some(h)) = (obj, hash) {
+                    Arc::make_mut(&mut self.hashes).insert(*id, h);
+                }
                 Arc::make_mut(&mut self.pos).insert(*obj, pos.clone());
                 applied.touched.insert(*obj);
                 applied.touched.extend(list.holder());
@@ -734,6 +815,9 @@ impl Replica {
                     ids.remove(&List::Comments(*s));
                     ids.remove(&List::Anims(*s));
                 }
+                if let Obj::Media(m) = obj {
+                    Arc::make_mut(&mut self.hashes).remove(m);
+                }
                 applied.touched.insert(*obj);
                 applied.touched.extend(list.holder());
                 applied.deleted.extend(gone);
@@ -774,7 +858,15 @@ impl Replica {
             return Ok(());
         }
         let list = List::of(obj, self.parent(obj).ok_or_else(|| not_found(obj))?).ok_or_else(|| not_found(obj))?;
-        let new = make(obj, m)?;
+        // A media item whose hash stays keeps its bytes.
+        let kept = match obj {
+            Obj::Media(id) => self.doc.media.iter().find(|x| x.id.0 == id).map(|x| (self.hash_of(x), x.data.clone())),
+            _ => None,
+        };
+        let (new, hash) = self.make_item(obj, m, kept)?;
+        if let (Obj::Media(id), Some(h)) = (obj, hash) {
+            Arc::make_mut(&mut self.hashes).insert(id, h);
+        }
         let entry = self.entry_at(obj).map(|(_, i)| i);
         let d = Arc::make_mut(&mut self.doc);
         match (obj, new) {
@@ -905,6 +997,24 @@ impl Replica {
         }
         Ok(())
     }
+
+    /// [`make`], and for a media item its content hash, with its bytes when this replica has them
+    /// (`kept`: the hash and bytes it had, kept while the hash stays).
+    fn make_item(&self, obj: Obj, mut m: Map<String, Value>, kept: Option<(String, Arc<Vec<u8>>)>) -> Result<(Item, Option<String>), Error> {
+        let Obj::Media(_) = obj else { return Ok((make(obj, m)?, None)) };
+        let hash = match m.remove(HASH) {
+            Some(Value::String(h)) if is_hash(&h) => h,
+            _ => return Err(Error::Invalid(format!("{obj:?}: no content hash"))),
+        };
+        let mut item = make(obj, m)?;
+        if let Item::Media(x) = &mut item {
+            x.data = match kept {
+                Some((h, data)) if h == hash => data,
+                _ => self.bytes.get(&hash).unwrap_or_default(),
+            };
+        }
+        Ok((item, Some(hash)))
+    }
 }
 
 /// The object `obj` made from its fields `m` (its id from `obj`, the lists of objects inside it
@@ -938,14 +1048,10 @@ fn make(obj: Obj, mut m: Map<String, Value>) -> Result<Item, Error> {
             Item::Shape(x)
         }
         Obj::Media(id) => {
-            let bytes = match m.remove(BYTES) {
-                Some(Value::String(h)) => unhex(&h).ok_or_else(|| Error::Invalid(format!("{what}: its bytes don't read")))?,
-                None => vec![],
-                Some(_) => return Err(Error::Invalid(format!("{what}: its bytes don't read"))),
-            };
+            m.remove(HASH);
             let mut x: MediaItem = read(without(m, ID_ONLY), &what)?;
             x.id = MediaId(id);
-            x.data = Arc::new(bytes);
+            x.data = Arc::default();
             Item::Media(x)
         }
         Obj::Comment(..) => Item::Comment(read(m, &what)?),

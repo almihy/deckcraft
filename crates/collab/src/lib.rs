@@ -38,6 +38,8 @@
 //! - **Derived data** ([`Recompute`]): group boxes and connector ends are recomputed only by the
 //!   author of a batch that the server ordered after someone else's, and sent as a follow-up.
 //! - Values are JSON in both encodings ([`message`]: postcard with a version byte, or JSON).
+//! - **Media by hash** ([`media`]): a media object carries its bytes' SHA-256, not the bytes; they go
+//!   through a media store beside the session, and an item shows without them until they arrive.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
@@ -46,6 +48,7 @@ pub mod client;
 mod diff;
 pub mod frac;
 mod history;
+pub mod media;
 pub mod message;
 pub mod replica;
 pub mod server;
@@ -58,6 +61,7 @@ pub use client::{Client, HISTORY_LIMIT};
 pub use deckcraft_model::Presentation;
 pub use diff::{Diff, diff};
 pub use history::{BatchKind, Notice};
+pub use media::MediaBytes;
 pub use message::{Accepted, Access, CatchUp, ClientMsg, Hello, Processed, Resume, ServerMsg};
 pub use replica::{Applied, Mode, Replica};
 pub use server::{COMMENT_ONLY, Journal, Outgoing, Server, SessionState, VIEW_ONLY};

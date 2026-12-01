@@ -15,7 +15,7 @@ use crate::change::{Change, Obj};
 use crate::history::{BACK, BatchKind, FWD, Notice, Step, Touches};
 use crate::message::{Accepted, Access, CatchUp, ClientMsg, Hello, Processed, Resume, ServerMsg};
 use crate::replica::{Mode, Replica};
-use crate::{Diff, Error, NoRecompute, Recompute, diff};
+use crate::{Diff, Error, MediaBytes, NoRecompute, Recompute, diff};
 
 /// The most undo steps a client keeps by default.
 pub const HISTORY_LIMIT: usize = 1000;
@@ -104,13 +104,18 @@ impl Client {
 
     /// Start from the server's `Welcome` (which must carry a snapshot).
     pub fn join(welcome: ServerMsg) -> Result<Client, Error> {
+        Client::join_with(welcome, MediaBytes::new())
+    }
+
+    /// [`join`](Self::join) with the media bytes at hand (the transport keeps them, shared).
+    pub fn join_with(welcome: ServerMsg, bytes: MediaBytes) -> Result<Client, Error> {
         let ServerMsg::Welcome { session, client_id, seq, catch_up, processed, access, secret } = welcome else {
             return Err(Error::Protocol("expected a welcome with the presentation".into()));
         };
         let CatchUp::Snapshot(snapshot) = catch_up else {
             return Err(Error::Protocol("expected a welcome with the presentation".into()));
         };
-        let mut confirmed = Replica::from_snapshot(snapshot)?;
+        let mut confirmed = Replica::from_snapshot_with(snapshot, bytes)?;
         let space = space_for(&mut confirmed, client_id);
         Ok(Client {
             session,
@@ -131,6 +136,34 @@ impl Client {
             notices: Vec::new(),
             access,
         })
+    }
+
+    /// The media bytes this client has, by content hash (what it uploads, and where what it
+    /// fetches goes).
+    pub fn media_bytes(&self) -> &MediaBytes {
+        self.view.media_bytes()
+    }
+
+    /// The content hashes of pictures (and other media) the view shows without their bytes.
+    pub fn missing_media(&self) -> Vec<String> {
+        let mut out = self.view.missing_media();
+        for h in self.confirmed.missing_media() {
+            if !out.contains(&h) {
+                out.push(h);
+            }
+        }
+        out
+    }
+
+    /// Bytes fetched for content hash `hash` arrived: they go in wherever they are missing (not an
+    /// edit: nothing to send). Returns whether the view changed; bytes that aren't what the hash
+    /// names are refused (an error).
+    pub fn media_arrived(&mut self, hash: &str, bytes: Arc<Vec<u8>>) -> Result<bool, Error> {
+        if !self.view.media_bytes().insert_checked(hash, bytes) {
+            return Err(Error::Invalid(format!("the bytes fetched for {hash} are something else")));
+        }
+        self.confirmed.fill_media();
+        Ok(self.view.fill_media())
     }
 
     /// This client's id (its new objects' ids are `id << ID_SPACE_SHIFT | n`).
@@ -221,6 +254,8 @@ impl Client {
         let d = diff(&self.view, doc)?;
         if d.changes.is_empty() {
             self.view = d.replica;
+            // An edit made on a copy from before some bytes arrived shows them too.
+            self.view.fill_media();
             self.keep_ids();
             return Ok(None);
         }
@@ -230,6 +265,7 @@ impl Client {
             Step::new(id, label, self.next_batch, &self.view, &d.replica, &d.changes)
         });
         self.view = d.replica;
+        self.view.fill_media();
         self.keep_ids();
         let step_id = step.as_ref().map(|s| s.id);
         if let Some(s) = step {
@@ -534,7 +570,7 @@ impl Client {
                 }
             }
             CatchUp::Snapshot(snapshot) => {
-                let mut confirmed = Replica::from_snapshot(snapshot)?;
+                let mut confirmed = Replica::from_snapshot_with(snapshot, self.confirmed.media_bytes().clone())?;
                 confirmed.document_mut().id_space = self.space.clone();
                 self.confirmed = confirmed;
                 self.seq = seq;

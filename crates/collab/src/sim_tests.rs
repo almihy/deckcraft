@@ -612,3 +612,42 @@ fn a_deck_that_doesnt_read_back_cant_be_shared() {
     Arc::make_mut(&mut doc.slides[0]).shapes[0].xfrm = Some(deckcraft_model::Xfrm::new(f64::NAN, 0.0, 1.0, 1.0));
     assert!(Server::new(doc, "", Limits::default()).is_err());
 }
+
+#[test]
+fn a_picture_travels_as_its_hash_and_its_bytes_arrive_without_an_edit() {
+    let mut s = Server::new(base(), "tok", Limits::default()).unwrap();
+    let (mut a, mut b) = (join(&mut s), join(&mut s));
+    let png: Arc<Vec<u8>> = Arc::new((0..5000u32).map(|i| (i * 7) as u8).collect());
+    let h = crate::media::hash(&png);
+    let msg = edit(&mut a, |d| {
+        d.add_media("p.png", "image/png", (*png).clone());
+    })
+    .unwrap();
+    // Only the hash travels; the author keeps the bytes to upload.
+    let ClientMsg::Changes { changes, .. } = &msg else { panic!("not changes") };
+    assert_eq!(crate::media::hashes_in(changes), vec![h.clone()]);
+    assert!(message::encode(&msg).unwrap().len() < png.len());
+    assert!(a.media_bytes().contains(&h));
+    let ida = a.id();
+    send(&mut s, ida, vec![msg], &mut [&mut a, &mut b]);
+    // The author's confirmed picture keeps its bytes; the other has it without them.
+    let has = |c: &Client| c.document().media.iter().any(|m| *m.data == *png);
+    assert!(has(&a) && !a.missing_media().contains(&h));
+    assert!(!has(&b));
+    assert!(b.missing_media().contains(&h));
+    assert_eq!(a.view(), b.view(), "the same deck, bytes or not");
+    // Bytes that aren't the picture are refused; the right ones go in and nothing is sent.
+    assert!(b.media_arrived(&h, Arc::new(vec![1, 2, 3])).is_err());
+    assert!(b.media_arrived(&h, png.clone()).unwrap());
+    assert!(has(&b) && !b.missing_media().contains(&h));
+    let same = b.document().clone();
+    assert!(b.edit(&same).unwrap().is_none());
+    // A newcomer's snapshot carries the hash, not the bytes.
+    let c = join(&mut s);
+    assert!(c.missing_media().contains(&h));
+    // Renaming the picture keeps its bytes.
+    let msg = edit(&mut b, |d| d.media[0].name = "q.png".into()).unwrap();
+    let idb = b.id();
+    send(&mut s, idb, vec![msg], &mut [&mut a, &mut b]);
+    assert!(has(&a) && has(&b));
+}
