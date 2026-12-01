@@ -62,9 +62,9 @@ pub use deckcraft_model::Presentation;
 pub use diff::{Diff, diff};
 pub use history::{BatchKind, Notice};
 pub use media::MediaBytes;
-pub use message::{Accepted, Access, CatchUp, ClientMsg, Hello, Person, Processed, Resume, ServerMsg};
+pub use message::{Accepted, Access, CatchUp, ClientMsg, EditingText, Hello, PEOPLE, Person, Presence, Processed, Resume, ServerMsg};
 pub use replica::{Applied, Mode, Replica};
-pub use server::{COMMENT_ONLY, Journal, Outgoing, Server, SessionState, VIEW_ONLY};
+pub use server::{COMMENT_ONLY, Gate, Journal, Outgoing, Server, SessionState, VIEW_ONLY};
 
 /// Compare secrets (tokens, keys) without stopping at the first difference.
 pub fn same_secret(a: &str, b: &str) -> bool {
@@ -145,6 +145,8 @@ impl Recompute for NoRecompute {
 
 #[cfg(test)]
 mod frac_tests;
+#[cfg(test)]
+mod presence_tests;
 #[cfg(test)]
 mod replica_tests;
 #[cfg(test)]

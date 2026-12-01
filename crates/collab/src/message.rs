@@ -3,8 +3,9 @@
 //! agents). Property values inside are JSON in both ([`crate::Json`]).
 //!
 //! After FigCraft's `crates/collab/src/message.rs` (MIT OR Apache-2.0), cut to what document sync
-//! needs: no managing, libraries, branches or signals. Presence comes later as new variants at the
-//! end of the enums (postcard numbers variants by position, so existing ones never move).
+//! needs: no managing, libraries, branches or signals. Presence (FigCraft's `Presence`, cut to a
+//! slide) is the last variant of each enum (postcard numbers variants by position, so existing
+//! ones never move).
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -12,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::Error;
 use crate::change::Change;
 
-/// The protocol a [`Hello`] speaks.
-pub const PROTOCOL: u32 = 1;
+/// The protocol a [`Hello`] speaks (2: people have colours, and presence).
+pub const PROTOCOL: u32 = 2;
 
 /// The first byte of every binary message.
 pub const WIRE_VERSION: u8 = 1;
@@ -120,6 +121,8 @@ pub enum ClientMsg {
         seq: u64,
     },
     Ping,
+    /// Where this participant is now (latest wins; never stored).
+    Presence(Presence),
 }
 
 /// Server → client.
@@ -155,14 +158,85 @@ pub enum ServerMsg {
     People {
         people: Vec<Person>,
     },
+    /// Someone else's presence (theirs only, latest wins); a newcomer gets everyone's after its
+    /// welcome.
+    Presence {
+        client_id: u32,
+        presence: Presence,
+    },
 }
 
-/// Someone in a session: their client id, the name others see and what they may do.
+/// Someone in a session: their client id, the name others see, what they may do and their colour
+/// (`#RRGGBB`, from [`PEOPLE`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Person {
     pub id: u32,
     pub name: String,
     pub role: Access,
+    pub color: String,
+}
+
+/// The colours the server hands out, the first one nobody in the session has (FigCraft's
+/// palette).
+pub const PEOPLE: [&str; 8] = ["#0D99FF", "#9747FF", "#14AE5C", "#F24822", "#D9730D", "#E83E8C", "#00A3A3", "#665CE0"];
+
+/// Most selected shapes a presence carries (others are left out).
+pub const MAX_PRESENCE_SELECTION: usize = 512;
+
+/// Coordinates in a presence are kept within this far from the slide's origin (points).
+const MAX_COORD: f64 = 1.0e7;
+
+/// Where someone is and what they look at: ephemeral (never stored, dropped when they leave),
+/// latest wins. After FigCraft's `Presence` (MIT OR Apache-2.0), on DeckCraft's slides: shape ids
+/// are unique per slide only, so the pointer, the selection, the view and the text all belong to
+/// the slide named.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Presence {
+    /// The slide shown in the normal view (its id); `None` elsewhere (a master, the sorter).
+    pub slide: Option<u32>,
+    /// The pointer over that slide, in slide coordinates (points).
+    pub pointer: Option<(f64, f64)>,
+    /// The selected shapes on that slide.
+    pub selection: Vec<u32>,
+    /// The part of the slide in view, `(x, y, width, height)` in slide coordinates (what someone
+    /// following sees).
+    pub view: Option<(f64, f64, f64, f64)>,
+    /// The text being typed in, with the caret and the selection.
+    pub text: Option<EditingText>,
+}
+
+/// Someone typing in a shape's text (or a table cell's): the selection's two ends as
+/// `(paragraph, character)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditingText {
+    pub shape: u32,
+    /// The table cell `(row, column)`, when typing in one.
+    pub cell: Option<(u32, u32)>,
+    pub anchor: (u32, u32),
+    pub caret: (u32, u32),
+}
+
+impl Presence {
+    /// Untrusted input made safe to pass on and show: numbers that aren't finite go (with what
+    /// holds them), coordinates are kept near the slide, the selection loses repeats and is cut
+    /// to [`MAX_PRESENCE_SELECTION`], and nothing but the slide stays without one.
+    pub fn clean(mut self) -> Presence {
+        let near = |v: f64| v.is_finite() && v.abs() <= MAX_COORD;
+        self.pointer = self.pointer.filter(|(x, y)| near(*x) && near(*y));
+        self.view = self.view.filter(|(x, y, w, h)| near(*x) && near(*y) && near(*w) && near(*h) && *w > 0.0 && *h > 0.0);
+        let mut seen = std::collections::BTreeSet::new();
+        self.selection.retain(|id| seen.insert(*id));
+        self.selection.truncate(MAX_PRESENCE_SELECTION);
+        if self.slide.is_none() {
+            self.pointer = None;
+            self.selection.clear();
+            self.view = None;
+            self.text = None;
+        }
+        self
+    }
 }
 
 /// The binary form of `msg`: [`WIRE_VERSION`], then postcard.

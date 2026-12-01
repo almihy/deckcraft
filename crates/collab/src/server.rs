@@ -13,7 +13,7 @@ use deckcraft_model::{ID_SPACE_SHIFT, MAX_ID_SPACE, Presentation};
 use serde::{Deserialize, Serialize};
 
 use crate::change::{Change, Obj, Target};
-use crate::message::{Accepted, Access, CatchUp, ClientMsg, Hello, PROTOCOL, Processed, Resume, ServerMsg};
+use crate::message::{Accepted, Access, CatchUp, ClientMsg, Hello, PEOPLE, PROTOCOL, Presence, Processed, Resume, ServerMsg};
 use crate::replica::{Mode, Replica};
 use crate::{Error, Limits, same_secret};
 
@@ -70,6 +70,30 @@ pub struct SessionState {
     pub log: Vec<Accepted>,
 }
 
+/// What a session server's host checks and records before a batch is accepted
+/// ([`Server::receive_with`]): a refusal from either leaves the session as it was and the author
+/// gets a [`ServerMsg::Reject`] with the reason.
+pub trait Gate {
+    /// Whether the batch may go in (its pictures are in the media store, say).
+    fn check(&mut self, _from: u32, _changes: &[Change]) -> Result<(), String> {
+        Ok(())
+    }
+    /// Keep `entry` (the batch, accepted) where a restart finds it, before anyone hears of it.
+    /// What a gate records is not also kept for [`Server::take_journal`].
+    fn record(&mut self, _entry: &Journal) -> Result<(), String> {
+        Ok(())
+    }
+    /// Whether [`record`](Self::record) keeps entries (else they go to the server's journal).
+    fn records(&self) -> bool {
+        false
+    }
+}
+
+/// Checks nothing and records nothing: [`Server::receive`].
+struct Open;
+
+impl Gate for Open {}
+
 /// A session server for one deck.
 #[derive(Clone, Debug)]
 pub struct Server {
@@ -97,6 +121,11 @@ pub struct Server {
     /// Connected clients that may not edit everything.
     limited: BTreeMap<u32, Access>,
     journal: Option<Vec<Journal>>,
+    /// Each client id's colour (kept when they leave, so they get it back when they return and
+    /// nobody took it meanwhile).
+    colors: BTreeMap<u32, String>,
+    /// Connected clients' latest presence (for newcomers).
+    presence: BTreeMap<u32, Presence>,
 }
 
 /// Slides keep a layout that exists: a slide made or given a layout that isn't there (someone
@@ -179,6 +208,8 @@ impl Server {
             log_bytes: 0,
             limited: BTreeMap::new(),
             journal: None,
+            colors: BTreeMap::new(),
+            presence: BTreeMap::new(),
         }
     }
 
@@ -245,7 +276,10 @@ impl Server {
                 if acc.seq != self.seq + 1 {
                     return Err(Error::Protocol(format!("journal sequence {} after {}", acc.seq, self.seq)));
                 }
-                self.commit(acc.author, &acc.changes)?;
+                // Accepted once already: applied as it was, whoever's space its ids are in.
+                let mut next = self.state.clone();
+                let applied = next.apply(&acc.changes, Mode::Strict)?;
+                self.install((next, applied.deleted), &acc.changes);
                 if let Some(p) = self.issued.get_mut(&acc.author) {
                     p.note(acc.batch_id, false);
                 }
@@ -287,9 +321,34 @@ impl Server {
         self.peers.iter().map(|(id, n)| (*id, n.as_str()))
     }
 
-    /// Who is connected, with what they may do (what [`ServerMsg::People`] says).
+    /// Who is connected, with what they may do and their colour (what [`ServerMsg::People`] says).
     pub fn people(&self) -> Vec<crate::Person> {
-        self.peers.iter().map(|(id, n)| crate::Person { id: *id, name: n.clone(), role: self.limited.get(id).copied().unwrap_or_default() }).collect()
+        self.peers
+            .iter()
+            .map(|(id, n)| crate::Person {
+                id: *id,
+                name: n.clone(),
+                role: self.limited.get(id).copied().unwrap_or_default(),
+                color: self.colors.get(id).cloned().unwrap_or_default(),
+            })
+            .collect()
+    }
+
+    /// Client `id`'s latest presence, if it is connected and sent one.
+    pub fn presence(&self, id: u32) -> Option<&Presence> {
+        self.presence.get(&id)
+    }
+
+    /// A colour for client `id`, who is joining: the one it had, unless someone connected has it
+    /// now, else the first of [`PEOPLE`] nobody connected has (all taken: by turns).
+    fn color_for(&mut self, id: u32) -> String {
+        let taken: BTreeSet<&str> = self.peers.keys().filter(|p| **p != id).filter_map(|p| self.colors.get(p)).map(String::as_str).collect();
+        let color = match self.colors.get(&id) {
+            Some(c) if !taken.contains(c.as_str()) => c.clone(),
+            _ => PEOPLE.iter().find(|c| !taken.contains(*c)).copied().unwrap_or(PEOPLE[taken.len() % PEOPLE.len()]).to_string(),
+        };
+        self.colors.insert(id, color.clone());
+        color
     }
 
     /// The highest sequence number client `id` said it applied.
@@ -375,13 +434,18 @@ impl Server {
         };
         let processed = self.issued.get(&id).cloned().unwrap_or_default();
         let welcome = ServerMsg::Welcome { session: self.session, client_id: id, seq: self.seq, catch_up, processed, access, secret };
+        self.color_for(id);
         self.peers.insert(id, hello.name);
+        // A new connection for the same id: what it showed before is stale.
+        self.presence.remove(&id);
         if access == Access::Edit {
             self.limited.remove(&id);
         } else {
             self.limited.insert(id, access);
         }
-        Ok((id, vec![Outgoing::To(id, welcome)]))
+        let mut out = vec![Outgoing::To(id, welcome)];
+        out.extend(self.presence.iter().map(|(from, p)| Outgoing::To(id, ServerMsg::Presence { client_id: *from, presence: p.clone() })));
+        Ok((id, out))
     }
 
     /// Whether `r` may take its client id back: it carries the secret that id was given with, or
@@ -399,11 +463,18 @@ impl Server {
         self.acked.remove(&id);
         self.limited.remove(&id);
         self.peers.remove(&id);
+        self.presence.remove(&id);
         Vec::new()
     }
 
     /// A message from client `from` (which has joined).
     pub fn receive(&mut self, from: u32, msg: ClientMsg) -> Vec<Outgoing> {
+        self.receive_with(from, msg, &mut Open)
+    }
+
+    /// [`receive`](Self::receive), with a batch checked by `gate` and recorded by it before it is
+    /// accepted.
+    pub fn receive_with(&mut self, from: u32, msg: ClientMsg, gate: &mut dyn Gate) -> Vec<Outgoing> {
         if !self.peers.contains_key(&from) {
             return vec![Outgoing::To(from, ServerMsg::Refused { reason: "say hello first".into() })];
         }
@@ -419,17 +490,27 @@ impl Server {
                     Some(Access::Comment) if !changes.iter().all(Change::is_comment) => Err(Error::Invalid(COMMENT_ONLY.into())),
                     _ => {
                         denied = false;
-                        self.accept(from, base_seq, &changes)
+                        gate.check(from, &changes).map_err(Error::Invalid).and_then(|()| self.prepare(from, base_seq, &changes))
                     }
                 };
+                // The batch is valid: it goes in once the gate has recorded it.
+                let result = result.and_then(|next| {
+                    let acc = Accepted { seq: self.seq + 1, author: from, batch_id, changes: changes.clone() };
+                    let entry = Journal::Accepted(acc);
+                    gate.record(&entry).map_err(|e| Error::Invalid(format!("the server couldn't keep it ({e}): try again")))?;
+                    Ok((next, entry))
+                });
                 if let Some(p) = self.issued.get_mut(&from) {
                     p.note(batch_id, result.is_err());
                 }
                 match result {
-                    Ok(()) => {
-                        let acc = Accepted { seq: self.seq, author: from, batch_id, changes };
+                    Ok((next, entry)) => {
+                        self.install(next, &changes);
+                        let Journal::Accepted(acc) = entry else { return Vec::new() };
                         self.remember(acc.clone());
-                        self.note(Journal::Accepted(acc.clone()));
+                        if !gate.records() {
+                            self.note(Journal::Accepted(acc.clone()));
+                        }
                         vec![Outgoing::All(ServerMsg::Changes(acc))]
                     }
                     Err(e) => {
@@ -444,6 +525,15 @@ impl Server {
                 Vec::new()
             }
             ClientMsg::Ping => vec![Outgoing::To(from, ServerMsg::Pong)],
+            // Passed on to the others, never stored but the latest (for newcomers).
+            ClientMsg::Presence(p) => {
+                let p = p.clean();
+                if self.presence.get(&from) == Some(&p) {
+                    return Vec::new();
+                }
+                self.presence.insert(from, p.clone());
+                vec![Outgoing::Others(from, ServerMsg::Presence { client_id: from, presence: p })]
+            }
         }
     }
 
@@ -464,8 +554,8 @@ impl Server {
         }
     }
 
-    /// Validate and apply a batch; on success it has the next sequence number.
-    fn accept(&mut self, from: u32, base_seq: u64, changes: &[Change]) -> Result<(), Error> {
+    /// Validate a batch: the state it makes, with what it deleted (nothing changes yet).
+    fn prepare(&self, from: u32, base_seq: u64, changes: &[Change]) -> Result<(Replica, Vec<Obj>), Error> {
         if changes.len() > self.limits.max_changes {
             return Err(Error::Invalid(format!("{} changes in one batch (at most {})", changes.len(), self.limits.max_changes)));
         }
@@ -473,7 +563,13 @@ impl Server {
             return Err(Error::Protocol(format!("based on sequence {base_seq}, but the server is at {}", self.seq)));
         }
         self.check_ids(from, changes)?;
-        self.commit(from, changes)
+        let mut next = self.state.clone();
+        let applied = next.apply(changes, Mode::Strict)?;
+        if next.object_count() > self.limits.max_objects {
+            return Err(Error::Invalid(format!("more than {} objects", self.limits.max_objects)));
+        }
+        check_layouts(&self.state, &next, &applied)?;
+        Ok((next, applied.deleted))
     }
 
     /// New objects take ids from their creator's space, unless they were deleted before (undo
@@ -493,24 +589,17 @@ impl Server {
         Ok(())
     }
 
-    /// Apply a valid batch: the next sequence number.
-    fn commit(&mut self, _from: u32, changes: &[Change]) -> Result<(), Error> {
-        let mut next = self.state.clone();
-        let applied = next.apply(changes, Mode::Strict)?;
-        if next.object_count() > self.limits.max_objects {
-            return Err(Error::Invalid(format!("more than {} objects", self.limits.max_objects)));
-        }
-        check_layouts(&self.state, &next, &applied)?;
+    /// Take a prepared batch's state: the next sequence number.
+    fn install(&mut self, (next, deleted): (Replica, Vec<Obj>), changes: &[Change]) {
         for c in changes {
             if let Change::Create { obj, .. } = c {
                 self.deleted.remove(obj);
             }
         }
-        self.deleted.extend(applied.deleted);
+        self.deleted.extend(deleted);
         self.forget_deleted();
         self.state = next;
         self.seq += 1;
-        Ok(())
     }
 
     /// The current values of what `changes` touched (for clients that keep no confirmed copy).
