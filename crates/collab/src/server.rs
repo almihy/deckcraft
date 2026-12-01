@@ -287,6 +287,11 @@ impl Server {
         self.peers.iter().map(|(id, n)| (*id, n.as_str()))
     }
 
+    /// Who is connected, with what they may do (what [`ServerMsg::People`] says).
+    pub fn people(&self) -> Vec<crate::Person> {
+        self.peers.iter().map(|(id, n)| crate::Person { id: *id, name: n.clone(), role: self.limited.get(id).copied().unwrap_or_default() }).collect()
+    }
+
     /// The highest sequence number client `id` said it applied.
     pub fn acked(&self, id: u32) -> Option<u64> {
         self.acked.get(&id).copied()

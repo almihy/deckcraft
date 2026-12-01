@@ -462,7 +462,7 @@ impl Client {
                 self.repair_refused(&mine, recompute)?;
                 Ok(self.flush(recompute))
             }
-            ServerMsg::Pong => Ok(Vec::new()),
+            ServerMsg::Pong | ServerMsg::People { .. } => Ok(Vec::new()),
             ServerMsg::Welcome { .. } if self.online => Err(Error::Protocol("already joined".into())),
             ServerMsg::Welcome { session, client_id, seq, catch_up, processed, access, secret } => {
                 if session != self.session || client_id != self.id {

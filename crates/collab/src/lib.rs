@@ -62,7 +62,7 @@ pub use deckcraft_model::Presentation;
 pub use diff::{Diff, diff};
 pub use history::{BatchKind, Notice};
 pub use media::MediaBytes;
-pub use message::{Accepted, Access, CatchUp, ClientMsg, Hello, Processed, Resume, ServerMsg};
+pub use message::{Accepted, Access, CatchUp, ClientMsg, Hello, Person, Processed, Resume, ServerMsg};
 pub use replica::{Applied, Mode, Replica};
 pub use server::{COMMENT_ONLY, Journal, Outgoing, Server, SessionState, VIEW_ONLY};
 

@@ -21,7 +21,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
-pub use deckcraft_collab::{ClientMsg, Hello, ServerMsg};
+pub use deckcraft_collab::{ClientMsg, Hello, Person, ServerMsg};
 
 use deckcraft_collab::{Client, MediaBytes, Notice, Obj, Owner, Recompute, media, message};
 use deckcraft_model::{Presentation, Shape, ShapeKind, Xfrm};
@@ -55,6 +55,8 @@ pub struct Live {
     /// The pictures' (and other media's) bytes at hand, by content hash: what the host uploads
     /// before sending a batch that uses them, and where what it fetches goes.
     pub media: MediaBytes,
+    /// Who is in the session (the server's last word on it).
+    pub people: Vec<Person>,
 }
 
 /// The engine's derived data, recomputed over what a batch touched: the box of every group
@@ -262,6 +264,7 @@ impl Session {
             broken: None,
             notices: vec![],
             media,
+            people: vec![],
         }));
         Ok(())
     }
@@ -283,7 +286,10 @@ impl Session {
     /// A message from the server. Applied by the next [`Session::collab_sync_msgs`].
     pub fn collab_receive_msg(&mut self, msg: ServerMsg) {
         if let Some(live) = self.collab.as_deref_mut() {
-            live.inbox.push_back(msg);
+            match msg {
+                ServerMsg::People { people } => live.people = people,
+                msg => live.inbox.push_back(msg),
+            }
         }
     }
 
@@ -349,6 +355,14 @@ impl Session {
         live.inbox.clear();
         if let Some(c) = live.client.as_mut() {
             c.disconnect();
+        }
+    }
+
+    /// Sign in with `token` from the next connection on (a session server's tokens are
+    /// short-lived: the host passes a fresh one before they run out).
+    pub fn collab_set_token(&mut self, token: &str) {
+        if let Some(live) = self.collab.as_deref_mut() {
+            live.hello.token = token.to_string();
         }
     }
 
@@ -517,6 +531,7 @@ impl Session {
             "broken": live.broken,
             "snapshotUndo": live.snapshot_undo,
             "missingMedia": c.map(|c| c.missing_media().len()),
+            "people": live.people,
         })
     }
 }

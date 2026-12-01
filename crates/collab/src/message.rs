@@ -151,6 +151,18 @@ pub enum ServerMsg {
         reason: String,
     },
     Pong,
+    /// Who is in the session now (to everyone, after someone joins or leaves).
+    People {
+        people: Vec<Person>,
+    },
+}
+
+/// Someone in a session: their client id, the name others see and what they may do.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Person {
+    pub id: u32,
+    pub name: String,
+    pub role: Access,
 }
 
 /// The binary form of `msg`: [`WIRE_VERSION`], then postcard.

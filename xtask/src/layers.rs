@@ -44,6 +44,9 @@ pub const TABLE: &[(&str, Class)] = &[
     ("anim", Class::Layer(2)),
     ("format", Class::Layer(2)),
     ("collab", Class::Layer(2)),
+    // The live-editing transport and media stores (over `collab`; engine-free, so the session
+    // server stays small).
+    ("collab-net", Class::Layer(3)),
     ("render", Class::Layer(3)),
     ("pptx", Class::Layer(3)),
     ("ppt", Class::Layer(3)),
@@ -56,6 +59,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("deckcraft", Class::Exempt),
     ("cli", Class::Exempt),
     ("web", Class::Exempt),
+    ("server", Class::Exempt),
     ("xtask", Class::Exempt),
 ];
 
