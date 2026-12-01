@@ -59,6 +59,17 @@ pub fn stroke_width(icon: &Icon, w: f64, h: f64) -> f64 {
     (span * design / VIEW).clamp(0.25, 400.0)
 }
 
+/// The icon as an SVG document `size` pixels square, stroked in `color` (any CSS colour the caller has checked) with
+/// round caps and joins, as Insert draws it.
+pub fn svg(icon: &Icon, size: f64, color: &str) -> String {
+    let stroke = if icon.stroke.is_finite() && icon.stroke > 0.0 { icon.stroke } else { 2.0 };
+    let paths: String = icon.d.split(" | ").map(str::trim).filter(|d| !d.is_empty()).map(|d| format!("<path d=\"{d}\"/>")).collect();
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{size}\" height=\"{size}\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"{color}\"          stroke-width=\"{}\" stroke-linecap=\"round\" stroke-linejoin=\"round\">{paths}</svg>",
+        num(stroke)
+    )
+}
+
 fn parsed() -> &'static HashMap<&'static str, BezPath> {
     static CACHE: OnceLock<HashMap<&str, BezPath>> = OnceLock::new();
     CACHE.get_or_init(|| {
@@ -226,5 +237,19 @@ mod tests {
             }
         }
         n
+    }
+
+    #[test]
+    fn icon_render_draws_each_subpath_and_refuses_what_is_not_a_colour() {
+        let mut s = Session::with_new();
+        let all = s.execute("icon.render", &json!({})).unwrap();
+        assert_eq!(all["icons"].as_array().map(Vec::len), Some(icons().len()), "no name: every icon");
+        let down = s.execute("icon.render", &json!({"name": "arrow_down", "size": 48, "color": "#336699"})).unwrap();
+        let svg = down["svg"].as_str().unwrap();
+        assert_eq!(down["name"], "arrow-down");
+        assert_eq!(svg.matches("<path ").count(), 2, "the shaft and the head are separate paths: {svg}");
+        assert!(svg.contains("stroke=\"#336699\"") && svg.contains("width=\"48\""), "{svg}");
+        assert!(s.execute("icon.render", &json!({"name": "star", "color": "red\" onload=\"x"})).is_err());
+        assert!(s.execute("icon.render", &json!({"names": ["star", "nope"]})).is_err());
     }
 }

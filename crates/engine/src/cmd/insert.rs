@@ -54,6 +54,15 @@ pub fn specs() -> Vec<CommandSpec> {
             insert_icon
         ),
         cmd!(query "insert.icons", "Icon Gallery", [], None, "{} → [{name, label, category}]", always, list_icons),
+        cmd!(
+            query "icon.render",
+            "Draw Icon",
+            [],
+            None,
+            "{name? | names?: [name] (neither: every icon), size?: px (24), color?: #RRGGBB|currentColor (currentColor)} → {name, label, category, svg} for `name`, else {icons: [{name, label, category, svg}]}",
+            always,
+            render_icons
+        ),
         cmd!(query "shape.presets", "Shape Gallery", [], None, "{} → [{name, label, category}]", always, presets),
         cmd!("insert.textBox", "Text Box", ["Insert", "Text"], None, "{rect?: [x,y,w,h], text?: string}", has_slide, text_box),
         cmd!(
@@ -268,6 +277,33 @@ fn presets(_s: &mut Session, _p: &Value) -> Result<Value> {
 
 fn list_icons(_s: &mut Session, _p: &Value) -> Result<Value> {
     Ok(Value::Array(crate::icons::icons().iter().map(|i| json!({"name": i.name, "label": i.label, "category": i.category})).collect()))
+}
+
+/// Icons as SVG, for a page that draws its own gallery of what `insert.icon` inserts.
+fn render_icons(_s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "icon.render";
+    let size = p.get("size").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(24.0).min(4096.0);
+    let color = str_param(p, "color").unwrap_or("currentColor");
+    let hex = color.strip_prefix('#').is_some_and(|h| matches!(h.len(), 3 | 6) && h.chars().all(|c| c.is_ascii_hexdigit()));
+    if !hex && color != "currentColor" {
+        return Err(bad(CMD, format!("`color` is #RRGGBB or currentColor, not `{color}`")));
+    }
+    let entry = |icon: &crate::icons::Icon| json!({"name": icon.name, "label": icon.label, "category": icon.category, "svg": crate::icons::svg(icon, size, color)});
+    if let Some(name) = str_param(p, "name") {
+        let icon = crate::icons::find(name).ok_or_else(|| bad(CMD, format!("unknown icon `{name}`; see insert.icons")))?;
+        return Ok(entry(icon));
+    }
+    let icons: Vec<Value> = match p.get("names").and_then(Value::as_array) {
+        Some(names) => names
+            .iter()
+            .map(|n| {
+                let name = n.as_str().unwrap_or_default();
+                crate::icons::find(name).map(entry).ok_or_else(|| bad(CMD, format!("unknown icon `{name}`; see insert.icons")))
+            })
+            .collect::<Result<_>>()?,
+        None => crate::icons::icons().iter().map(entry).collect(),
+    };
+    Ok(json!({"icons": icons}))
 }
 
 /// A Lucide stroke icon: custom geometry, no fill, round line scaled from the 24-unit design.
