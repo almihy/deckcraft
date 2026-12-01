@@ -54,7 +54,8 @@ use std::rc::Rc;
 use craft::web_host::Mode;
 use craft::web_host::web::{FileData, Host, Message};
 use deckcraft_ui_egui::SlideApp;
-use wasm_bindgen::JsValue;
+use wasm_bindgen::closure::Closure;
+use wasm_bindgen::{JsCast as _, JsValue};
 
 use crate::events::{View, Watch};
 
@@ -154,6 +155,55 @@ impl Bridge {
                 init.set_detail(&js_sys::JSON::parse(&fields.to_string()).map_err(error)?);
                 let event = web_sys::CustomEvent::new_with_event_init_dict(&message_type, &init).map_err(error)?;
                 self.canvas.dispatch_event(&event).map(|_| ()).map_err(error)
+            }
+        }
+    }
+
+    /// Keyboard shortcuts (Ctrl+S, Undo, Delete) reach the app only while its canvas, or the text field it types
+    /// through, has the page's focus. So the page can hand it the keyboard without a click on the slide:
+    /// - framed (`?host=parent`): when the page focuses the frame (`iframe.focus()`) and nothing in it holds focus,
+    ///   the canvas takes it;
+    /// - either host: `deckcraft:focus` (a `postMessage` from the parent, or a `CustomEvent` on the canvas) focuses
+    ///   the canvas, unless the app is typing in its own text field.
+    pub fn listen_focus(&self) {
+        let Some(window) = web_sys::window() else { return };
+        let canvas = self.canvas.clone();
+        let focus = move |always: bool| {
+            let active = web_sys::window().and_then(|w| w.document()).and_then(|d| d.active_element());
+            let canvas_element: &web_sys::Element = canvas.as_ref();
+            let free = active.as_ref().is_none_or(|el| el.tag_name().eq_ignore_ascii_case("body") || el == canvas_element);
+            // The app's own text field (the text agent eframe types and composes through) keeps the keyboard.
+            let typing = active.as_ref().is_some_and(|el| matches!(el.tag_name().to_ascii_lowercase().as_str(), "input" | "textarea"));
+            if free || (always && !typing) {
+                let _ = canvas.focus();
+            }
+        };
+        let message_type = format!("{APP}:focus");
+        match self.host.mode() {
+            Mode::Parent => {
+                let on_focus = focus.clone();
+                let framed = Closure::<dyn Fn(web_sys::Event)>::new(move |_: web_sys::Event| on_focus(false));
+                if window.add_event_listener_with_callback("focus", framed.as_ref().unchecked_ref()).is_ok() {
+                    framed.forget();
+                }
+                let (origin, parent) = (window.location().origin().ok(), window.parent().ok().flatten());
+                let asked = Closure::<dyn Fn(web_sys::MessageEvent)>::new(move |event: web_sys::MessageEvent| {
+                    let from_parent = origin.as_deref() == Some(event.origin().as_str())
+                        && event.source().zip(parent.as_ref()).is_some_and(|(sender, parent)| js_sys::Object::is(&sender, parent));
+                    let kind = js_sys::Reflect::get(&event.data(), &JsValue::from_str("type")).ok().and_then(|t| t.as_string());
+                    if from_parent && kind.as_deref() == Some(message_type.as_str()) {
+                        focus(true);
+                    }
+                });
+                if window.add_event_listener_with_callback("message", asked.as_ref().unchecked_ref()).is_ok() {
+                    asked.forget();
+                }
+            }
+            Mode::Page => {
+                let asked = Closure::<dyn Fn(web_sys::Event)>::new(move |_: web_sys::Event| focus(true));
+                if self.canvas.add_event_listener_with_callback(&message_type, asked.as_ref().unchecked_ref()).is_ok() {
+                    asked.forget();
+                }
             }
         }
     }

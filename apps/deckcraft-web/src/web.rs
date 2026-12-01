@@ -89,6 +89,7 @@ pub fn start() {
                     };
                     if let Some(bridge) = &app_bridge {
                         bridge.listen(cc.egui_ctx.clone());
+                        bridge.listen_focus();
                     }
                     let mut app = SlideApp::new(&cc.egui_ctx, platform).map_err(|error| std::io::Error::other(error.to_string()))?;
                     app.services.presenter = crate::presenter::opener(&cc.egui_ctx);
