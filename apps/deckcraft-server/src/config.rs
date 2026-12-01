@@ -116,7 +116,7 @@ impl Config {
             media,
             serve_media,
             save_every,
-            linger: secs("DECKCRAFT_LINGER_SECONDS", 120)?,
+            linger: secs("DECKCRAFT_LINGER_SECONDS", 600)?,
             allow_origin: env("DECKCRAFT_ALLOW_ORIGIN").unwrap_or_else(|| "*".into()),
             limits,
         })

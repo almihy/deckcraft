@@ -188,7 +188,7 @@ docker build -f apps/deckcraft-server/Dockerfile -t deckcraft-server .
 | `DECKCRAFT_STORAGE_URL`, `DECKCRAFT_STORAGE_TOKEN` | decks in `{data}/decks` | Deck storage over HTTP: `GET {url}/decks/{deck}/current` (the `.deckcraft`; `404`: a new deck) and `POST {url}/decks/{deck}/versions` (multipart: `editors`, JSON `[{id, name}]` of who edited since the last version, and `file`), with `Authorization: Bearer {token}` |
 | `DECKCRAFT_MEDIA_URL`, `DECKCRAFT_MEDIA_TOKEN` | media in `{data}/media`, served by this server | Media store over HTTP: `GET`/`PUT {url}/media/{sha256}` with the bearer token |
 | `DECKCRAFT_SAVE_MINUTES` | `5` | A version this often while a deck is edited |
-| `DECKCRAFT_LINGER_SECONDS` | `120` | A deck nobody is in stays open this long (people resume into it), then closes |
+| `DECKCRAFT_LINGER_SECONDS` | `600` | A deck nobody is in stays open this long (people resume into it, offline edits included), then closes; someone offline longer than that, alone in the deck, loses their unsent edits (they are told) |
 | `DECKCRAFT_ALLOW_ORIGIN` | `*` | CORS for the media endpoint |
 | `DECKCRAFT_MAX_MESSAGE_MB` | `64` | Largest message a client may send |
 | `DECKCRAFT_LOG` | `info` | `error`, `warn`, `info`, `debug` |

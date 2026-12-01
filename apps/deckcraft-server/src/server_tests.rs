@@ -276,3 +276,85 @@ fn a_crash_loses_nothing_the_journal_brings_the_session_back_and_people_resume()
     assert_eq!(saved.slides[0].shapes.len(), Presentation::default().slides[0].shapes.len() + 5);
     assert_eq!(v[0].1.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["p-a"]);
 }
+
+#[test]
+fn stopping_saves_a_version_with_people_still_in_and_they_resume_into_the_next_server() {
+    let data = dir("stop");
+    let mut hub = Hub::new(config(&data));
+    let line = Line::join(&mut hub, 1, Hello::new("", ""), claims("p-a"));
+    let welcome = line.messages().into_iter().find(|m| matches!(m, ServerMsg::Welcome { .. })).unwrap();
+    let mut a = Client::join(welcome).unwrap();
+    let mut d = (**a.document()).clone();
+    let id = rect(&mut d, 40.0);
+    hub.handle(HubIn::Msg { conn: line.conn, msg: a.edit(&Arc::new(d)).unwrap().unwrap() });
+    for m in line.messages() {
+        a.receive(m, &NoRecompute).unwrap();
+    }
+    hub.stop();
+    assert!(line.rx.try_iter().any(|o| matches!(o, Out::Close(_))), "connections are closed");
+    let storage = DirStorage::new(data.join("decks")).unwrap();
+    let v = storage.versions("deck-2");
+    assert_eq!(v.len(), 1, "a version on stopping");
+    assert_eq!(v[0].1.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["p-a"]);
+    assert!(deckcraft_format::load(&std::fs::read(&v[0].0).unwrap()).unwrap().slides[0].shape(id).is_some());
+    // The next server: the same session, resumed by delta.
+    let mut hub = Hub::new(config(&data));
+    a.disconnect();
+    let ClientMsg::Hello(hello) = a.reconnect(Hello::new("", "")) else { panic!("not a hello") };
+    let line = Line::join(&mut hub, 2, hello, claims("p-a"));
+    let Some(ServerMsg::Welcome { client_id, catch_up, .. }) = line.messages().into_iter().find(|m| matches!(m, ServerMsg::Welcome { .. })) else {
+        panic!("no welcome")
+    };
+    assert_eq!(client_id, a.id());
+    assert!(matches!(catch_up, deckcraft_collab::CatchUp::Delta(_)));
+}
+
+#[test]
+fn http_storage_loads_and_posts_versions_as_multipart() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let mut seen = vec![];
+        for (i, s) in listener.incoming().take(3).enumerate() {
+            let mut s = s.unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut req = vec![];
+            let mut buf = [0u8; 65536];
+            loop {
+                let n = s.read(&mut buf).unwrap_or(0);
+                req.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&req).to_string();
+                let Some(end) = text.find("\r\n\r\n") else { if n == 0 { break } else { continue } };
+                let len = text[..end]
+                    .lines()
+                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                    .unwrap_or(0);
+                if req.len() >= end + 4 + len || n == 0 {
+                    break;
+                }
+            }
+            seen.push(String::from_utf8_lossy(&req).to_string());
+            let reply: &[u8] = match i {
+                0 => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                1 => b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                _ => b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nDECK",
+            };
+            s.write_all(reply).unwrap();
+        }
+        seen
+    });
+    let st = crate::storage::HttpStorage::new(&base, "service-token");
+    assert_eq!(st.load("d1").unwrap(), None);
+    let editors = vec![crate::storage::Editor { id: "u1".into(), name: "Ada".into() }];
+    st.save_version("d1", b"deck bytes", &editors).unwrap();
+    assert_eq!(st.load("d1").unwrap(), Some(b"DECK".to_vec()));
+    let seen = server.join().unwrap();
+    assert!(seen[0].starts_with("GET /decks/d1/current "));
+    assert!(seen[0].to_ascii_lowercase().contains("authorization: bearer service-token"));
+    let post = &seen[1];
+    assert!(post.starts_with("POST /decks/d1/versions "));
+    assert!(post.contains("multipart/form-data; boundary="));
+    assert!(post.contains("name=\"editors\"") && post.contains(r#"[{"id":"u1","name":"Ada"}]"#));
+    assert!(post.contains("name=\"file\"; filename=\"d1.deckcraft\"") && post.contains("deck bytes"));
+}

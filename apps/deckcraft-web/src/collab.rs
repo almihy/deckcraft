@@ -149,6 +149,11 @@ impl Collab {
                     {
                         session.collab_set_token(&token);
                         link.set_token(&token);
+                        // Refused (an expired token, a server asking to come back later): try
+                        // again with the fresh one.
+                        if link.status().state == deckcraft_collab_net::State::Refused {
+                            link.retry();
+                        }
                         continue;
                     }
                     self.leave(session);

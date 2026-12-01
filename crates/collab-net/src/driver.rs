@@ -288,6 +288,16 @@ impl<S: Socket> Driver<S> {
         }
     }
 
+    /// Try again now, whatever happened (a refusal included: the host has a fresh token, or the
+    /// server asked to try again later).
+    pub fn retry(&mut self, now: Instant) {
+        if self.stopped || self.held || self.state == State::Live {
+            return;
+        }
+        self.attempt = 0;
+        self.connect(now);
+    }
+
     /// Leave the session for good.
     pub fn stop(&mut self) {
         self.stopped = true;

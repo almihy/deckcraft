@@ -169,6 +169,11 @@ impl WebLink {
         self.driver.status()
     }
 
+    /// See [`Driver::retry`].
+    pub fn retry(&mut self) {
+        self.driver.retry(Instant::now());
+    }
+
     /// See [`Driver::hold`].
     pub fn hold(&mut self, peer: &mut dyn Peer, offline: bool) {
         self.driver.hold(peer, offline, Instant::now());

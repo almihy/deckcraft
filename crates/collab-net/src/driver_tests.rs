@@ -210,6 +210,12 @@ fn a_dropped_connection_comes_back_with_growing_pauses_and_a_refusal_ends_it() {
     r.d.tick(&mut r.p, r.t);
     assert_eq!(r.d.sock.opened.len(), opens);
     assert_eq!(r.d.status().reason.as_deref(), Some("signed out"));
+    // The host signs in again: it connects and resumes.
+    r.d.retry(r.t);
+    assert_eq!(r.d.sock.opened.len(), opens + 1);
+    r.d.on_open(&mut r.p, r.t);
+    r.settle();
+    assert_eq!(r.d.state(), State::Live);
 }
 
 #[test]
