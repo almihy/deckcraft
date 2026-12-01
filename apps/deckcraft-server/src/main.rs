@@ -23,6 +23,7 @@ fn mint(args: &[String]) -> Result<String, String> {
         name: need("--name")?,
         role: arg(args, "--role").unwrap_or_else(|| "edit".into()),
         exp: token::now_secs() + ttl,
+        agent: args.iter().any(|a| a == "--agent"),
     };
     if !token::is_deck_id(&claims.deck) || claims.access().is_none() {
         return Err("--deck takes letters, digits, - and _; --role edit, comment or view".into());

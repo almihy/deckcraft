@@ -211,6 +211,13 @@ One port carries everything:
   messages a second (400 at once), or more than 64 MiB in one message is closed. Presence counts
   apart: over 40 a second (80 at once) it is dropped, not closed (clients send at most about 30).
 - **`GET /health`**: `{"ok": true, "decks": n, "people": n}`.
+- **`GET /decks/{deck}`**, `Authorization: Bearer {session token for that deck}`: `{"deck", "held",
+  "people"}`, whether this server holds the deck (loaded, or loading) and how many are in it. An app
+  that changes a deck's file itself asks first: a deck held here is changed through the session
+  (its next version would overwrite the file otherwise).
+- **Agents**: a token with `"agent": true` (a person's agent working for them; `deckcraft-server
+  token … --agent`) joins as anyone does, and a version is saved as soon as it leaves, with others
+  still in, so what it did is a version of its own.
 - **`GET` / `PUT /media/{sha256}`** (when the media are kept locally), `Authorization: Bearer
   {session token}`; putting needs the `edit` role, and bytes that aren't what the hash names are
   refused. A token gets only the media its deck uses or was given (uploaded for it), and a change

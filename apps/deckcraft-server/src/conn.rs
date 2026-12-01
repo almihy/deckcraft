@@ -155,10 +155,31 @@ pub fn serve(mut stream: TcpStream, conn: u64, cfg: &Config, hub: &Sender<HubIn>
                 None => text(&mut stream, cfg, "503 Service Unavailable", "the hub isn't answering"),
             }
         }
+        ("GET", p) if p.starts_with("/decks/") => deck_state(&mut stream, cfg, hub, &head, p.trim_start_matches("/decks/")),
         (m @ ("GET" | "PUT"), p) if p.starts_with("/media/") && cfg.serve_media => {
             media(&mut stream, cfg, hub, &head, m == "PUT", p.trim_start_matches("/media/"))
         }
         _ => text(&mut stream, cfg, "404 Not Found", "not here"),
+    }
+}
+
+/// `GET /decks/{deck}`, signed in with a session token for that deck: whether this server holds
+/// it and how many are in it (`{deck, held, people}`). The app asks before it changes the deck's
+/// file itself: a deck held here is changed through the session.
+fn deck_state(stream: &mut TcpStream, cfg: &Config, hub: &Sender<HubIn>, head: &Head, deck: &str) {
+    let bearer = head.header("authorization").and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
+    let claims = match token::verify(bearer, &cfg.secret, token::now_secs()) {
+        Ok(c) => c,
+        Err(e) => return text(stream, cfg, "401 Unauthorized", &e),
+    };
+    if claims.deck != deck {
+        return text(stream, cfg, "403 Forbidden", "the token is for another presentation");
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let state = hub.send(HubIn::Deck(deck.to_string(), tx)).ok().and_then(|()| rx.recv_timeout(Duration::from_secs(5)).ok());
+    match state.and_then(|s| serde_json::to_vec(&s).ok()) {
+        Some(b) => respond(stream, cfg, "200 OK", "application/json", &b),
+        None => text(stream, cfg, "503 Service Unavailable", "the hub isn't answering"),
     }
 }
 

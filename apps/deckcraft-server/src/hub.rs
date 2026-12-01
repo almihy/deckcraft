@@ -52,6 +52,8 @@ pub enum HubIn {
     /// Save everything and stop; the answer says it is done.
     Stop(Sender<()>),
     Health(Sender<Health>),
+    /// Whether `deck` is held (loaded, or being loaded) and how many are in it.
+    Deck(String, Sender<DeckState>),
     /// A deck the loader thread read.
     Loaded(Loaded),
     /// A media request signed in for `deck`: may it get `hash` (`put` false), or did it just keep
@@ -78,10 +80,21 @@ pub struct Health {
     pub people: usize,
 }
 
+/// What the deck endpoint says of one deck: whether this server holds it (an edit to its file
+/// elsewhere would be overwritten by the session's next version) and how many are in it.
+#[derive(Clone, Debug, Serialize)]
+pub struct DeckState {
+    pub deck: String,
+    pub held: bool,
+    pub people: usize,
+}
+
 struct Conn {
     deck: String,
     client: u32,
     out: SyncSender<Out>,
+    /// A person's agent (its token says so): its leaving saves a version.
+    agent: bool,
 }
 
 /// Someone waiting for their deck to load.
@@ -342,6 +355,11 @@ impl Hub {
             HubIn::Health(tx) => {
                 let _ = tx.send(Health { ok: true, decks: self.decks.len(), people: self.conns.len() });
             }
+            HubIn::Deck(deck, tx) => {
+                let people = self.decks.get(&deck).map_or(0, |d| d.conns.len());
+                let held = self.decks.contains_key(&deck) || self.loading.contains_key(&deck);
+                let _ = tx.send(DeckState { deck, held, people });
+            }
             HubIn::Loaded(Loaded { deck, result }) => self.loaded(&deck, result.map(|d| *d)),
             HubIn::Media { deck, hash, put, reply } => {
                 let _ = reply.send(self.media(&deck, hash, put));
@@ -455,7 +473,7 @@ impl Hub {
             let _ = c.out.try_send(Out::Close("signed in elsewhere".into()));
         }
         d.empty_since = None;
-        self.conns.insert(conn, Conn { deck: claims.deck.clone(), client: id, out });
+        self.conns.insert(conn, Conn { deck: claims.deck.clone(), client: id, out, agent: claims.agent });
         log::info!("event=join deck={} client={id} sub={} role={}", claims.deck, claims.sub, claims.role);
         let deck = claims.deck.clone();
         self.deliver(&deck, outs);
@@ -502,6 +520,10 @@ impl Hub {
             let deck = c.deck.clone();
             self.save(&deck);
         } else {
+            // A person's agent done with its work: what it did is a version of its own.
+            if c.agent {
+                self.save(&c.deck);
+            }
             self.people(&c.deck);
         }
     }

@@ -45,7 +45,7 @@ fn config(data: &std::path::Path) -> Config {
 }
 
 fn token(deck: &str, sub: &str, name: &str, role: &str) -> String {
-    token::sign(&Claims { deck: deck.into(), sub: sub.into(), name: name.into(), role: role.into(), exp: token::now_secs() + 600 }, SECRET).unwrap()
+    token::sign(&Claims { deck: deck.into(), sub: sub.into(), name: name.into(), role: role.into(), exp: token::now_secs() + 600, agent: false }, SECRET).unwrap()
 }
 
 /// A participant as the engine holds one: the core client, its queue and its pictures.
@@ -222,7 +222,7 @@ impl Line {
 }
 
 fn claims(sub: &str) -> Claims {
-    Claims { deck: "deck-2".into(), sub: sub.into(), name: sub.into(), role: "edit".into(), exp: token::now_secs() + 600 }
+    Claims { deck: "deck-2".into(), sub: sub.into(), name: sub.into(), role: "edit".into(), exp: token::now_secs() + 600, agent: false }
 }
 
 #[test]
@@ -367,7 +367,7 @@ fn http_storage_loads_and_posts_versions_as_multipart() {
 }
 
 fn claims_for(deck: &str, sub: &str) -> Claims {
-    Claims { deck: deck.into(), sub: sub.into(), name: sub.into(), role: "edit".into(), exp: token::now_secs() + 600 }
+    Claims { deck: deck.into(), sub: sub.into(), name: sub.into(), role: "edit".into(), exp: token::now_secs() + 600, agent: false }
 }
 
 /// Join `deck` as `sub` on connection `conn`, with the client the welcome makes.
@@ -575,4 +575,44 @@ fn the_servers_requests_to_an_outside_media_store_name_the_deck() {
     let seen = server.join().unwrap();
     assert!(seen[0].starts_with(&format!("GET /media/{h}?deck=deck-m ")), "{}", seen[0]);
     assert!(seen[1].starts_with(&format!("HEAD /media/{h}?deck=deck-m ")), "asked without fetching: {}", seen[1]);
+}
+
+#[test]
+fn an_agent_leaving_saves_a_version_with_people_still_in_and_the_deck_says_who_holds_it() {
+    let data = dir("agent");
+    let mut hub = Hub::new(config(&data));
+    let ask = |hub: &mut Hub, deck: &str| {
+        let (tx, rx) = channel();
+        hub.handle(HubIn::Deck(deck.into(), tx));
+        rx.recv().unwrap()
+    };
+    let s = ask(&mut hub, "deck-agent");
+    assert!(!s.held && s.people == 0, "not held before anyone joins");
+    let (_la, _a) = joined(&mut hub, 1, "deck-agent", "p-a");
+    let mut agent_claims = claims_for("deck-agent", "agent:p-a");
+    agent_claims.name = "Ada's agent".into();
+    agent_claims.agent = true;
+    let lg = Line::join(&mut hub, 2, Hello::new("", ""), agent_claims);
+    let welcome = lg.messages().into_iter().find(|m| matches!(m, ServerMsg::Welcome { .. })).unwrap();
+    let mut g = Client::join(welcome).unwrap();
+    let s = ask(&mut hub, "deck-agent");
+    assert!(s.held && s.people == 2);
+    let (id, msg) = add_rect(&mut g, 30.0);
+    exchange(&mut hub, &lg, &mut g, msg.into_iter().collect());
+    let storage = DirStorage::new(data.join("decks")).unwrap();
+    assert!(storage.versions("deck-agent").is_empty(), "no version while it is in");
+    hub.handle(HubIn::Left { conn: 2 });
+    let v = storage.versions("deck-agent");
+    assert_eq!(v.len(), 1, "the agent's leaving saved a version, with the person still in");
+    assert_eq!(v[0].1.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["Ada's agent"]);
+    assert!(deckcraft_format::load(&std::fs::read(&v[0].0).unwrap()).unwrap().slides[0].shape(id).is_some());
+    // A person leaving with others in saves nothing (nothing changed, and they are no agent).
+    let s = ask(&mut hub, "deck-agent");
+    assert!(s.held && s.people == 1);
+    // Its claims say `agent` only when it is one.
+    let t = token::sign(&claims_for("d", "p"), SECRET).unwrap();
+    let body = t.split('.').nth(1).unwrap();
+    use base64::Engine as _;
+    let json = String::from_utf8(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body).unwrap()).unwrap();
+    assert!(!json.contains("agent"), "{json}");
 }

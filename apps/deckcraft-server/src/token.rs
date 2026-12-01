@@ -22,6 +22,10 @@ pub struct Claims {
     pub role: String,
     /// Expiry, seconds since 1970.
     pub exp: u64,
+    /// A person's agent working in the deck for them (Arqiflow's): a version is saved as soon as
+    /// it leaves, so what it did is a version of its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent: bool,
 }
 
 impl Claims {
@@ -99,7 +103,7 @@ mod tests {
     use super::*;
 
     fn claims(exp: u64) -> Claims {
-        Claims { deck: "deck-1".into(), sub: "p1".into(), name: "Ada".into(), role: "edit".into(), exp }
+        Claims { deck: "deck-1".into(), sub: "p1".into(), name: "Ada".into(), role: "edit".into(), exp, agent: false }
     }
 
     #[test]
