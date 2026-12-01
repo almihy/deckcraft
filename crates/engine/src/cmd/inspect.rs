@@ -11,7 +11,7 @@ use crate::{Result, Session};
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "document.inspect", "Inspect Presentation", [], None, "{} → slides with titles, layouts, shape counts; selection; size; theme", has_doc, document),
-        cmd!(query "slide.inspect", "Inspect Slide", [], None, "{index?} → the slide's shapes with ids, kinds, boxes, text (and `overflow`: points its words run past the box), fills, animations, transition, notes (text, and notesBody with its formatting), tags", has_doc, slide),
+        cmd!(query "slide.inspect", "Inspect Slide", [], None, "{index?} → the slide's shapes with ids, kinds, boxes, text (and `overflow`: points its words run past the box), fills, a picture's `crop` [left, top, right, bottom] when it has one, animations, transition, notes (text, and notesBody with its formatting), tags", has_doc, slide),
         cmd!(query "slide.actions", "Inspect Slide Actions", [], None, "{index?} → {index, slideId, actions: [{owner, event, type, target, hyperlink}]}; lists shape click/hover actions and text-run links/hover actions (including table cells) without executing them", has_doc, actions),
         cmd!(query "shape.inspect", "Inspect Shape", [], None, "{id} → full shape JSON plus its effective box, its tags as {name: value}, and for a picture `picture` {brightness, contrast, sharpness, saturation, grayscale, recolor, transparentColor, transparency, crop, artistic, style} or for a table `table` {style, headerRow, totalRow, bandedRows, firstColumn, lastColumn, bandedColumns}", has_doc, shape),
         cmd!(query "commands.list", "List Commands", [], None, "{filter?: substring} → [{id, label, params, enabled}]", always, commands),
@@ -103,6 +103,10 @@ pub fn shape_summary(ctx: Option<&Ctx>, sh: &Shape, depth: usize) -> Value {
             }
             ShapeKind::Group { children, .. } if depth < 8 => {
                 o.insert("children".into(), Value::Array(children.iter().map(|c| shape_summary(None, c, depth + 1)).collect()));
+            }
+            ShapeKind::Picture { fill } if fill.crop.iter().any(|v| *v != 0.0) => {
+                // [left, top, right, bottom], fractions of the picture cut off each side (negative: space added).
+                o.insert("crop".into(), json!(fill.crop));
             }
             ShapeKind::Media(m) => {
                 o.insert("media".into(), json!({"id": m.media, "video": m.video, "autoplay": m.autoplay, "loop": m.loop_play}));

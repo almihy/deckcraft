@@ -764,7 +764,12 @@ impl Session {
                 }
             } else {
                 let notes_before = (id == "slide.notes" && st.notes_run.is_some()).then(|| old.clone());
-                push_undo(st, HistoryEntry { label: spec.label.to_string(), doc: old, selection: sel, vertex_kind });
+                // A batch is named by its caller (`label`), as the step it makes.
+                let label = match (id, params.get("label").and_then(Value::as_str)) {
+                    ("edit.batch", Some(l)) if !l.trim().is_empty() => l.trim().to_string(),
+                    _ => spec.label.to_string(),
+                };
+                push_undo(st, HistoryEntry { label, doc: old, selection: sel, vertex_kind });
                 st.notes_before = notes_before;
             }
         }

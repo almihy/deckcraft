@@ -893,3 +893,24 @@ fn a_picture_arriving_during_a_gesture_is_drawn_once_the_gesture_ends() {
     assert!(n.doc(1).media.iter().all(|m| !m.data.is_empty()));
     n.agree();
 }
+
+#[test]
+fn a_batch_is_one_step_of_your_own_in_a_session() {
+    let mut n = Net::new(2, false);
+    let r = n.run(
+        0,
+        "edit.batch",
+        json!({"label": "Add block", "commands": [
+            {"cmd": "shape.insert", "params": {"preset": "rect", "rect": [100, 100, 200, 100]}},
+            {"cmd": "shape.tags", "params": {"set": {"arqiflow:block": "map"}}},
+        ]}),
+    );
+    let x = id_of(&r["results"][0]);
+    n.settle();
+    n.agree();
+    assert!(n.shape(1, x).is_some_and(|sh| !sh.tags.is_empty()), "the other person has the shape and its tags");
+    n.run(0, "edit.undo", json!({}));
+    n.settle();
+    n.agree();
+    assert!(n.shape(1, x).is_none(), "one Undo takes the shape and its tags away together");
+}

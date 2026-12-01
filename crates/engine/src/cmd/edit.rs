@@ -43,6 +43,15 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "edit.selectAll", "Select All", ["Edit"], Some("Cmd+A"), "{scope?: slides}", has_slide, select_all),
         cmd!(noundo "edit.deselect", "Deselect", [], Some("Escape"), "{}", has_doc, deselect),
         cmd!(noundo "edit.select", "Select Objects", [], None, "{ids: [id], add?: bool, toggle?: bool}", has_slide, select),
+        cmd!(
+            "edit.batch",
+            "Edit",
+            [],
+            None,
+            "{commands: [{cmd, params?}], label?: the Undo step's name} → {results: [each command's answer]}; runs the commands in order as one change: one Undo step (and one change for the others in a live session); if one fails, none of them is kept. A shape a command adds is selected, so a later one can act on it without its id. Undo, Redo, file and window commands are refused inside it",
+            has_doc,
+            batch
+        ),
     ]
 }
 
@@ -68,6 +77,38 @@ fn undo(s: &mut Session, _p: &Value) -> Result<Value> {
 }
 fn redo(s: &mut Session, _p: &Value) -> Result<Value> {
     restore(s, true)
+}
+
+/// Commands a batch never runs: Undo and Redo act on the steps themselves, a batch inside a batch says nothing more, and
+/// file and window commands are not edits of the presentation.
+fn batchable(id: &str) -> bool {
+    !matches!(id, "edit.undo" | "edit.redo" | "edit.batch") && !id.starts_with("file.") && !id.starts_with("window.")
+}
+
+fn batch(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "edit.batch";
+    let list = p.get("commands").and_then(Value::as_array).ok_or_else(|| bad(CMD, "`commands` must be a list of {cmd, params}"))?;
+    if list.is_empty() {
+        return Err(bad(CMD, "`commands` is empty"));
+    }
+    let mut steps = Vec::with_capacity(list.len());
+    for (i, c) in list.iter().enumerate() {
+        let id = c.get("cmd").and_then(Value::as_str).ok_or_else(|| bad(CMD, format!("command {i} has no `cmd`")))?;
+        if !batchable(id) {
+            return Err(bad(CMD, format!("`{id}` can't run inside a batch")));
+        }
+        let params = c.get("params").cloned().unwrap_or_else(|| json!({}));
+        if !params.is_object() {
+            return Err(bad(CMD, format!("command {i}'s `params` must be an object")));
+        }
+        steps.push((id, params));
+    }
+    let mut results = Vec::with_capacity(steps.len());
+    for (id, params) in steps {
+        // Run as an inner command: the outermost (this one) makes the one Undo step, and puts everything back if any fails.
+        results.push(s.execute(id, &params)?);
+    }
+    Ok(json!({"results": results}))
 }
 
 fn slides_scope(s: &Session, p: &Value) -> bool {

@@ -7684,3 +7684,74 @@ fn editor_replacements_report_autocorrection_and_cancel_only_the_open_session() 
     assert!(std::sync::Arc::ptr_eq(&restored, &s.doc().unwrap().doc));
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
 }
+
+/// A 1×1 PNG.
+const BATCH_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf,
+    0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60,
+    0x82,
+];
+
+#[test]
+fn a_batch_is_one_undo_step_named_by_its_caller() {
+    let mut s = session();
+    let before = s.doc().unwrap().shapes().len();
+    let r = s
+        .execute(
+            "edit.batch",
+            &json!({"label": "Add Site map", "commands": [
+                {"cmd": "insert.picture", "params": {"data": cmd::base64_encode(BATCH_PNG), "name": "map.png", "rect": [100, 100, 200, 150]}},
+                {"cmd": "shape.tags", "params": {"set": {"arqiflow:block": "map"}}},
+            ]}),
+        )
+        .unwrap();
+    let id = r["results"][0]["id"].as_u64().unwrap() as u32;
+    let tags = |s: &Session| s.doc().unwrap().shapes().iter().find(|sh| sh.id == ShapeId(id)).map(|sh| sh.tags.clone());
+    assert_eq!(tags(&s), Some(vec![("arqiflow:block".to_string(), "map".to_string())]), "the tags reach the picture just added (selected)");
+    assert_eq!(s.doc().unwrap().history.undo.last().map(|e| e.label.as_str()), Some("Add Site map"));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().shapes().len(), before, "one Undo takes the picture and its tags away together");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(tags(&s).is_some_and(|t| !t.is_empty()));
+}
+
+#[test]
+fn a_batch_that_fails_keeps_nothing_and_refuses_undo_inside() {
+    let mut s = session();
+    let before = s.doc().unwrap().shapes().len();
+    let undo = s.doc().unwrap().history.undo.len();
+    let r = s.execute(
+        "edit.batch",
+        &json!({"commands": [
+            {"cmd": "shape.insert", "params": {"preset": "rect", "rect": [100, 100, 200, 100]}},
+            {"cmd": "shape.tags", "params": {"id": 999_999, "set": {"a": "b"}}},
+        ]}),
+    );
+    assert!(r.is_err());
+    assert_eq!(s.doc().unwrap().shapes().len(), before, "the rectangle is taken back");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    for bad in ["edit.undo", "edit.batch", "file.save"] {
+        assert!(s.execute("edit.batch", &json!({"commands": [{"cmd": bad}]})).is_err(), "{bad} refused");
+    }
+    assert!(s.execute("edit.batch", &json!({"commands": []})).is_err());
+}
+
+#[test]
+fn change_picture_can_keep_the_crop_and_inspect_says_it() {
+    let mut s = session();
+    let id = s.execute("insert.picture", &json!({"data": cmd::base64_encode(BATCH_PNG), "name": "a.png"})).unwrap()["id"].clone();
+    s.execute("picture.crop", &json!({"ids": [id], "left": 0.1, "right": 0.2})).unwrap();
+    s.execute("shape.outline", &json!({"ids": [id], "color": "#ff0000", "width": 3})).ok();
+    let crop = |s: &Session| match &s.doc().unwrap().shapes().iter().find(|sh| json!(sh.id) == id).unwrap().kind {
+        deckcraft_model::ShapeKind::Picture { fill } => fill.crop,
+        _ => panic!("not a picture"),
+    };
+    let inspected = s.execute("slide.inspect", &json!({})).unwrap();
+    let shape = inspected["shapes"].as_array().unwrap().iter().find(|sh| sh["id"] == id).unwrap().clone();
+    assert_eq!(shape["crop"], json!([0.1, 0.0, 0.2, 0.0]));
+    s.execute("picture.change", &json!({"ids": [id], "data": cmd::base64_encode(BATCH_PNG), "keepCrop": true})).unwrap();
+    assert_eq!(crop(&s), [0.1, 0.0, 0.2, 0.0]);
+    s.execute("picture.change", &json!({"ids": [id], "data": cmd::base64_encode(BATCH_PNG)})).unwrap();
+    assert_eq!(crop(&s), [0.0; 4], "as PowerPoint's Change Picture by default");
+}

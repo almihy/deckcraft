@@ -91,11 +91,15 @@ pub(super) fn picture_reset(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn picture_change(s: &mut Session, p: &Value) -> Result<Value> {
     let (name, bytes) = crate::cmd::insert::media_bytes(p, "picture.change")?;
     let ct = crate::cmd::insert::content_type(&name, &bytes);
+    // As PowerPoint's Change Picture the crop starts over; `keepCrop` keeps it (a picture drawn again at its uncropped size).
+    let keep_crop = bool_or(p, "keepCrop", false);
     let media = s.edit(|doc, _| doc.add_media(&name, ct, bytes).ok_or_else(|| bad("picture.change", NO_ID_SPACE)))?;
     edit_shapes(s, p, "picture.change", |sh| {
         if let deckcraft_model::ShapeKind::Picture { fill } = &mut sh.kind {
             fill.media = media;
-            fill.crop = [0.0; 4];
+            if !keep_crop {
+                fill.crop = [0.0; 4];
+            }
             fill.artistic = None;
         }
         Ok(())

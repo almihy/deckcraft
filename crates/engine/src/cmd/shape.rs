@@ -196,7 +196,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Change Picture",
             ["Picture Format", "Adjust"],
             None,
-            "{path? | data: base64, name?, ids?}",
+            "{path? | data: base64, name?, ids?, keepCrop?: bool (default false: the crop starts over, as PowerPoint's)}",
             has_selection,
             picture_change
         ),
