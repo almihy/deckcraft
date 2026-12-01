@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>DeckCraft live: A and B on the session server</title>
+<style>html,body{margin:0;height:100%;background:#1b1b1b;font:12px system-ui;color:#ccc}
+.row{display:flex;height:100%}.pane{flex:1;display:flex;flex-direction:column;border-right:2px solid #444}
+.bar{padding:4px 8px;background:#2b2b2b;display:flex;gap:10px;align-items:center}.bar b{color:#fff}
+.state{padding:1px 6px;border-radius:8px;background:#444}.state.live{background:#1e6b33;color:#fff}.state.offline{background:#7a5b12;color:#fff}.state.refused{background:#8a1f1f;color:#fff}
+button{font:12px system-ui;margin-left:auto}iframe{flex:1;border:0;width:100%}</style></head>
+<body><div class="row">
+<div class="pane"><div class="bar"><b>A</b><span class="state" id="sA">loading</span><span id="pA"></span><button id="oA">Go offline</button></div><iframe id="A"></iframe></div>
+<div class="pane"><div class="bar"><b>B</b><span class="state" id="sB">loading</span><span id="pB"></span><button id="oB">Go offline</button></div><iframe id="B"></iframe></div>
+</div>
+<script>
+// The demo page plays the host (Arqiflow's part later): each editor gets its own session token
+// (tokens.json, minted by mint.sh with `deckcraft-server token`) and joins the same deck.
+const server = new URLSearchParams(location.search).get("server") || "ws://127.0.0.1:8792/live";
+fetch("tokens.json").then(r => r.json()).then(tokens => {
+  for (const who of ["A", "B"]) {
+    const frame = document.getElementById(who), state = document.getElementById("s" + who), people = document.getElementById("p" + who);
+    const button = document.getElementById("o" + who);
+    let offline = false;
+    button.onclick = () => {
+      offline = !offline;
+      frame.contentWindow.postMessage({ type: "deckcraft:offline", offline }, location.origin);
+      button.textContent = offline ? "Come back" : "Go offline";
+    };
+    addEventListener("message", e => {
+      if (e.source !== frame.contentWindow || e.origin !== location.origin) return;
+      const m = e.data || {};
+      if (m.type === "deckcraft:ready") frame.contentWindow.postMessage({ type: "deckcraft:join", url: server, token: tokens[who] }, location.origin);
+      if (m.type === "deckcraft:session") {
+        state.textContent = m.state + (m.reason && m.state !== "live" ? " (" + m.reason + ")" : "");
+        state.className = "state " + m.state;
+        people.textContent = (m.people || []).map(p => p.name + " (" + p.role + ")").join(", ");
+      }
+    });
+    // B opens a moment after A.
+    setTimeout(() => { frame.src = "editor.html?host=parent"; }, who === "A" ? 0 : 1500);
+  }
+});
+</script></body></html>

@@ -19,6 +19,7 @@ use crate::SlideApp;
 pub(crate) mod context_menu;
 pub(crate) mod guides;
 pub(crate) mod handles;
+pub(crate) mod live;
 mod media;
 pub(crate) mod picture;
 pub(crate) mod previews;
@@ -50,6 +51,11 @@ pub(crate) fn show(app: &mut SlideApp, ui: &mut Ui) {
     let env = Env::of(ui);
     let scheme = env.get::<ZoomScheme>();
     let ppp = ui.ctx().pixels_per_point();
+    // Following someone in the live session: Escape stops; their view, when it changed.
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        live::stop_following(app);
+    }
+    live::follow_view(app, ppp, scheme.hundred);
     let mut view = app.canvas_view;
     let mut jumped = false;
     if let Some(zoom) = app.ui.zoom {
@@ -101,6 +107,8 @@ pub(crate) fn show(app: &mut SlideApp, ui: &mut Ui) {
             text_host::show_selection_ime(app, ui, &space);
             rulers::show_text_ruler(app, ui, &space, room, strips_clip);
             squiggles::show_marks(app, ui, &space);
+            live::track(app, ui, &space);
+            live::show(app, ui, &space);
             media::show_controls(app, ui, &space);
             // PLAN: assumed pub(super) fn slide_gifs(app: &mut SlideApp, now: f64) -> Vec<crate::media::Gif> (canvas-w7)
             let gifs = picture::slide_gifs(app, ui.input(|input| input.time));
@@ -140,6 +148,8 @@ pub(crate) fn show(app: &mut SlideApp, ui: &mut Ui) {
     }
     if shown.output.zoomed {
         app.ui.zoom = Some((zoom::device(&app.canvas_view, ppp) / scheme.hundred) as f32);
+        // Zooming yourself stops following.
+        live::stop_following(app);
     }
 }
 

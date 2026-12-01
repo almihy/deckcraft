@@ -172,6 +172,8 @@ pub struct SlideApp {
     pub(crate) icon_sheet: Option<String>,
     /// The editor canvas's authoritative view and geometry.
     pub canvas_view: craft::behavior::CanvasView,
+    /// Following someone in the live session: the view of theirs last shown.
+    pub(crate) follow: canvas::live::Follow,
     /// The document picture and its rendered region.
     pub picture: canvas::picture::SlidePicture,
     /// Alignment of the next tab stop inserted with the ruler.

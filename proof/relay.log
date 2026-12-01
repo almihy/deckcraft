@@ -1,0 +1,43 @@
+relay on http://127.0.0.1:8791 (web: G:/Software Development/deckcraft-collab/target-wasm/proof-web)
+client 1 joined (0 batches to catch up)
+client 2 joined (0 batches to catch up)
+(held) batch 1 from 1
+(held) batch 1 from 2
+#1 from 1 batch 1: putShape
+#2 from 2 batch 1: putShape
+#3 from 1 batch 2: setShape:xfrm
+#4 from 2 batch 2: setShape:xfrm
+#5 from 1 batch 3: setShape:fill
+#6 from 2 batch 3: setShape:xfrm
+#7 from 2 batch 4: setShape:xfrm
+#8 from 2 batch 5: setShape:xfrm
+#9 from 1 batch 4: setShape:text
+#10 from 1 batch 5: setShape:text
+#11 from 1 batch 6: setShape:text
+#12 from 1 batch 7: setShape:text
+#13 from 1 batch 8: setShape:text
+#14 from 2 batch 6: setShape:fill
+#15 from 1 batch 9: setShape:text
+#16 from 1 batch 10: setShape:text
+#17 from 1 batch 11: setShape:text
+#18 from 1 batch 12: setShape:text
+#19 from 1 batch 13: setShape:text
+#20 from 1 batch 14: setShape:text
+(held) batch 7 from 2
+(held) batch 15 from 1
+(held) batch 16 from 1
+(held) batch 17 from 1
+#21 from 2 batch 7: setShape:text
+#22 from 1 batch 15: setShape:text
+#23 from 1 batch 16: setShape:text
+#24 from 1 batch 17: setShape:text
+#25 from 1 batch 18: setShape:text
+client 1 left
+client 2 left
+client 1 joined (0 batches to catch up)
+client 2 joined (0 batches to catch up)
+#1 from 1 batch 1: putShape
+#2 from 1 batch 2: putShape
+#3 from 2 batch 1: setShape:xfrm
+#4 from 1 batch 3: setShape:fill
+#5 from 2 batch 2: setShape:fill, setShape:xfrm

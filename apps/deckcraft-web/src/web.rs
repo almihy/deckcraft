@@ -118,7 +118,11 @@ pub fn start() {
                     {
                         crate::host::Bridge::set_author(&mut app, &author);
                     }
-                    Ok(Box::new(WebShell { app, bridge: app_bridge, drops }))
+                    // Live editing: `deckcraft:join` from the parent page, or `?collab=ws://…&token=…`.
+                    let parent = app_bridge.is_some() && query_param("host").as_deref() == Some("parent");
+                    let direct = query_param("collab").map(|url| (url, query_param("token").unwrap_or_default()));
+                    let collab = crate::collab::Collab::new(cc.egui_ctx.clone(), parent, query_param("undo").as_deref() == Some("snapshot"), direct);
+                    Ok(Box::new(WebShell { app, bridge: app_bridge, drops, collab }))
                 }),
             )
             .await;
@@ -172,6 +176,8 @@ struct WebShell {
     bridge: Option<crate::host::Bridge>,
     /// Feeds the files dropped on the canvas into the app's intake once the browser has read them.
     drops: IntakeSender,
+    /// The live session (`deckcraft:join`, `?collab=`).
+    collab: crate::collab::Collab,
 }
 
 impl eframe::App for WebShell {
@@ -182,6 +188,7 @@ impl eframe::App for WebShell {
             bridge.open_files(&mut self.app);
         }
         self.app.logic(ctx);
+        self.collab.pump(&mut self.app.session);
         if let Some(bridge) = &self.bridge {
             bridge.report_dirty(&self.app);
         }

@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cmd;
+pub mod collab;
 pub mod compare;
 pub mod connect;
 pub mod drawtable;
@@ -537,6 +538,8 @@ pub struct Session {
     composition_settles: u64,
     active_generation: u64,
     text_edit_session: Option<TextEditSession>,
+    /// The live session the active document is in ([`collab`]).
+    collab: Option<Box<collab::Live>>,
 }
 
 impl Default for Session {
@@ -573,6 +576,7 @@ impl Session {
             composition_settles: 0,
             active_generation: 0,
             text_edit_session: None,
+            collab: None,
         }
     }
     /// Hand over a presentation read on another thread ([`cmd::file::read_presentation_file`]);
@@ -669,6 +673,13 @@ impl Session {
     /// failed outer command, and committing the resulting undo entry or journal record.
     fn execute_unguarded(&mut self, id: &str, params: &Value) -> Result<Value> {
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.into()))?;
+        // In a live session undo and redo are the user's own steps, not snapshots.
+        if self.depth == 0
+            && matches!(id, "edit.undo" | "edit.redo")
+            && let Some(r) = self.collab_undo(id == "edit.redo")
+        {
+            return r;
+        }
         if self.depth == 0 {
             let text_input = matches!(
                 id,
@@ -989,6 +1000,8 @@ pub(crate) fn push_undo(st: &mut DocState, e: HistoryEntry) {
     }
 }
 
+#[cfg(test)]
+mod collab_tests;
 #[cfg(test)]
 mod soak_tests;
 #[cfg(test)]

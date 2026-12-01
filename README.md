@@ -164,6 +164,65 @@ deckcraft-cli mcp --connect 7990 --control-token-file PATH   # drive the running
 deckcraft-cli mcp --automation-read-root DIR --automation-write-root DIR   # confine the headless agent to folders
 ```
 
+## Session server (editing together)
+
+`apps/deckcraft-server` runs live sessions: many decks at once, one session per deck, everyone in
+it seeing everyone's edits as they are made (`crates/collab`, the protocol; `crates/collab-net`,
+the client side, native and browser). People sign in with a short-lived token that the app which
+knows them signs; the server keeps each deck while people are in it, saves a `.deckcraft` version
+when the last person leaves, every few minutes while it is edited and when it stops, and journals
+every change before anyone hears of it (a change it can't write is refused), so a restart (or a
+crash) loses nothing: people reconnect and carry on, edits they made offline included. A deck's
+session outlives its stay in memory: someone who comes back days later, edits queued, rejoins the
+same session and their edits go in on top of everyone else's (unless the file was changed
+outside the session meanwhile: then it starts again from the file, and they are told what
+couldn't be kept). Everyone in a session also sees where the others are (presence): their colour,
+pointer, selection, the slide they're on and their text caret; never stored.
+
+```sh
+DECKCRAFT_SESSION_SECRET=… cargo run --release -p deckcraft-server            # serve
+DECKCRAFT_SESSION_SECRET=… deckcraft-server token --deck d1 --sub u1 --name Ada --role edit   # a token, for trying it
+docker build -f apps/deckcraft-server/Dockerfile -t deckcraft-server .
+```
+
+| Variable | Default | |
+|---|---|---|
+| `DECKCRAFT_SESSION_SECRET` | (required, 16+ characters) | Signs session tokens: HS256 JWTs with claims `deck`, `sub` (the person's id), `name`, `role` (`edit`, `comment` or `view`) and `exp` |
+| `DECKCRAFT_LISTEN` | `0.0.0.0:8792` | Address and port |
+| `DECKCRAFT_DATA_DIR` | `data` | Session journals; decks and media too when they are kept locally |
+| `DECKCRAFT_STORAGE_URL`, `DECKCRAFT_STORAGE_TOKEN` | decks in `{data}/decks` | Deck storage over HTTP: `GET {url}/decks/{deck}/current` (the `.deckcraft`; `404`: a new deck) and `POST {url}/decks/{deck}/versions` (multipart: `editors`, JSON `[{id, name}]` of who edited since the last version, and `file`), with `Authorization: Bearer {token}` |
+| `DECKCRAFT_MEDIA_URL`, `DECKCRAFT_MEDIA_TOKEN` | media in `{data}/media`, served by this server | Media store over HTTP: `GET`/`PUT {url}/media/{sha256}?deck={deck}` (and `HEAD` to check) with the bearer token; the deck is named so a store keeping pictures per owner knows whose they are |
+| `DECKCRAFT_SAVE_MINUTES` | `5` | A version this often while a deck is edited |
+| `DECKCRAFT_LINGER_SECONDS` | `600` | A deck nobody is in stays in memory this long, then it is saved and unloaded (its session stays on disk) |
+| `DECKCRAFT_KEEP_SESSION_DAYS` | `30` | An unloaded deck's session files stay this long: someone away that long still comes back into the same session with their offline edits; after it, into a new one (they are told what couldn't be kept) |
+| `DECKCRAFT_ALLOW_ORIGIN` | `*` | CORS for the media endpoint |
+| `DECKCRAFT_MAX_MESSAGE_MB` | `64` | Largest message a client may send |
+| `DECKCRAFT_LOG` | `info` | `error`, `warn`, `info`, `debug` |
+
+One port carries everything:
+
+- **WebSocket** on any path (`ws://host:8792/live`): the first message is the protocol's `Hello`
+  with the token in it (browsers can't set headers on a WebSocket); messages are binary (a version
+  byte, then postcard; JSON text is read too). The server answers `Welcome` (the deck as a snapshot,
+  or the batches missed when resuming, then everyone's `Presence`), then `Changes`, `Reject`,
+  `People` (`[{id, name, role, color, sub}]`, whenever someone joins or leaves: `id` per connection, `sub` the token's person, the same for two tabs of one person), `Presence` (someone's
+  slide, pointer, selection, view and text caret), `Pong`; `Refused` when the token or the
+  session says no. Clients ping every 15 s; a connection silent for 45 s, sending over 100
+  messages a second (400 at once), or more than 64 MiB in one message is closed. Presence counts
+  apart: over 40 a second (80 at once) it is dropped, not closed (clients send at most about 30).
+- **`GET /health`**: `{"ok": true, "decks": n, "people": n}`.
+- **`GET` / `PUT /media/{sha256}`** (when the media are kept locally), `Authorization: Bearer
+  {session token}`; putting needs the `edit` role, and bytes that aren't what the hash names are
+  refused. A token gets only the media its deck uses or was given (uploaded for it), and a change
+  that uses a picture not uploaded for its deck is refused. Pictures never travel inside the
+  session's messages: a change carries a picture's SHA-256, the client uploads the bytes before
+  sending the change, and the others fetch them (drawing a placeholder until they arrive). With
+  `DECKCRAFT_MEDIA_URL` the clients use that store directly, and the server accepts a change once
+  its pictures are in it.
+
+Decks are read on a thread of their own (a slow storage doesn't hold up the other sessions).
+Stopping (`SIGTERM`, Ctrl+C; Ctrl+Break on Windows) saves every deck first.
+
 ## Roadmap
 
 DeckCraft is in **alpha**. It covers **84% of the features tracked in [`docs/target-app-parity.md`](docs/target-app-parity.md) by breadth** (92% of the core

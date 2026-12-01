@@ -1026,6 +1026,42 @@ pub struct Presentation {
     /// Unmodelled presentation-level XML kept for round-trip.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw_ext: Option<String>,
+    /// While several people edit the deck live: the id space this copy allocates from (see
+    /// [`IdSpace`]). Never saved, never part of equality.
+    #[serde(skip)]
+    pub id_space: IdSpace,
+}
+
+/// Bits of an id below a client's id space: each space holds about a million ids.
+pub const ID_SPACE_SHIFT: u32 = 20;
+/// The most id spaces (clients over a deck's life). Ids stay below 2^31, the largest shape id a
+/// .pptx keeps as it is (`craft_pptx` renumbers the rest per slide on export).
+pub const MAX_ID_SPACE: u32 = (1 << (31 - ID_SPACE_SHIFT)) - 1;
+
+/// Live editing: ids are allocated from a space of their own per client, `space << 20 | n`, so two
+/// people adding a shape at the same moment get different ids. The counter is shared by every
+/// snapshot of the document (undo steps, the confirmed copy), so it never runs backwards.
+#[derive(Clone, Debug, Default)]
+pub struct IdSpace(Option<(u32, Arc<std::sync::atomic::AtomicU32>)>);
+
+impl PartialEq for IdSpace {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl IdSpace {
+    /// The space this copy allocates from, if any.
+    pub fn space(&self) -> Option<u32> {
+        self.0.as_ref().map(|(s, _)| *s)
+    }
+    /// The next id of the space (`None`: no space, or the space is used up). Every copy sharing
+    /// the space shares the counter.
+    pub fn alloc(&self) -> Option<u32> {
+        let (space, counter) = self.0.as_ref()?;
+        let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed).checked_add(1)?;
+        (n < 1 << ID_SPACE_SHIFT).then_some(space << ID_SPACE_SHIFT | n)
+    }
 }
 
 /// A drawing guide: a vertical line at `pos` points from the slide's left edge, or a horizontal
@@ -1048,9 +1084,47 @@ impl Presentation {
     /// once every id is in use (a hostile file can arrive that way): the deck cannot grow
     /// further, and callers must refuse the change rather than duplicate ids (#407).
     pub fn alloc_id(&mut self) -> Option<u32> {
+        if self.id_space.space().is_some() {
+            return self.id_space.alloc();
+        }
         let next = self.next_id.max(1).checked_add(1)?;
         self.next_id = next;
         Some(next)
+    }
+    /// Allocate from client id space `space` (1..=[`MAX_ID_SPACE`]) from now on, continuing above
+    /// every id of that space already in the deck; `None` goes back to the deck's own counter
+    /// (above every id in use). Shared by every later snapshot of this document.
+    pub fn set_id_space(&mut self, space: Option<u32>) {
+        let Some(space) = space.filter(|s| (1..=MAX_ID_SPACE).contains(s)) else {
+            self.id_space = IdSpace(None);
+            self.fix_next_id();
+            return;
+        };
+        let mut top = 0u32;
+        self.each_id(&mut |id| {
+            if id >> ID_SPACE_SHIFT == space {
+                top = top.max(id & ((1 << ID_SPACE_SHIFT) - 1));
+            }
+        });
+        self.id_space = IdSpace(Some((space, Arc::new(std::sync::atomic::AtomicU32::new(top)))));
+    }
+    /// Every slide, shape, layout, master and media id in the deck.
+    pub fn each_id(&self, f: &mut dyn FnMut(u32)) {
+        for s in &self.slides {
+            f(s.id.0);
+            walk(&s.shapes, &mut |sh, _| f(sh.id.0));
+        }
+        for ma in self.masters.iter().chain(self.notes_master.iter()).chain(self.handout_master.iter()) {
+            f(ma.id.0);
+            walk(&ma.shapes, &mut |sh, _| f(sh.id.0));
+            for l in &ma.layouts {
+                f(l.id.0);
+                walk(&l.shapes, &mut |sh, _| f(sh.id.0));
+            }
+        }
+        for md in &self.media {
+            f(md.id.0);
+        }
     }
     /// Make sure `next_id` is above every id in use (after loading a file).
     pub fn fix_next_id(&mut self) {

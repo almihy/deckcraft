@@ -1,0 +1,35 @@
+[package]
+name = "deckcraft-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "DeckCraft's live session server: many decks at once, one session each, people signed in with a session token, versions saved to storage, a journal so a restart loses nothing (headless, native only)"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "deckcraft-server"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+deckcraft-collab = { workspace = true }
+deckcraft-collab-net = { workspace = true }
+deckcraft-format = { workspace = true }
+deckcraft-model = { workspace = true }
+log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+# Session tokens: HS256 (HMAC-SHA-256) over base64url.
+hmac = "0.12"
+base64 = "0.22"
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+httparse = "1"
+ureq = "3"
+# Stopping gracefully (saving) on SIGTERM/SIGINT (Docker, systemd, Ctrl+C).
+ctrlc = { version = "3", features = ["termination"] }
