@@ -230,7 +230,7 @@ impl eframe::App for WebShell {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.app.ui(ui);
         if let Some(bridge) = &self.bridge {
-            bridge.report_events(&self.app, ui.ctx().zoom_factor());
+            bridge.report_events(&self.app, ui.ctx().pixels_per_point());
         }
     }
 }

@@ -128,9 +128,12 @@ impl Bridge {
     }
 
     /// After each frame: tell the host what changed in the selection, the document and the editor's state.
-    /// `zoom_factor`: CSS pixels per egui point (the interface size the person chose), so the slide's place is the page's.
-    pub fn report_events(&self, app: &SlideApp, zoom_factor: f32) {
-        let k = f64::from(zoom_factor);
+    /// `pixels_per_point`: the canvas's pixels per egui point (the screen's density and the interface size the person
+    /// chose). The slide's place is said in the page's CSS pixels: points times the canvas's CSS pixels per point, read from
+    /// the canvas itself (its CSS width over its pixel width), so it holds wherever the canvas's pixels and the screen's
+    /// density part (a browser that emulates a density, a canvas not yet resized).
+    pub fn report_events(&self, app: &SlideApp, pixels_per_point: f32) {
+        let k = css_per_point(&self.canvas, pixels_per_point);
         let slide = app.slide_rect().map(|r| {
             [f64::from(r.min.x) * k, f64::from(r.min.y) * k, f64::from(r.width()) * k, f64::from(r.height()) * k]
         });
@@ -244,4 +247,11 @@ impl Bridge {
             ctx.request_repaint();
         });
     }
+}
+
+/// CSS pixels per egui point on `canvas`: its pixels per point times its CSS pixels per canvas pixel.
+fn css_per_point(canvas: &web_sys::HtmlCanvasElement, pixels_per_point: f32) -> f64 {
+    let (css, px) = (f64::from(canvas.client_width()), f64::from(canvas.width()));
+    let per_px = if css > 0.0 && px > 0.0 { css / px } else { 1.0 };
+    f64::from(pixels_per_point) * per_px
 }
