@@ -156,10 +156,11 @@ fn load(cfg: &Config, deck: &str) -> Result<Deck, String> {
     let server = Server::new(doc, "", core_limits()).map_err(|e| format!("deck {deck} can't be shared: {e}"))?;
     // Its pictures go in the media store: people joining get only their hashes.
     let mut media = BTreeSet::new();
+    let store = cfg.media_for(deck);
     for m in &server.document().media {
         let h = server.replica().media_hash(m.id.0).unwrap_or_default();
-        if !m.data.is_empty() && !cfg.media.has(&h).unwrap_or(false) {
-            cfg.media.put(&h, &m.data)?;
+        if !m.data.is_empty() && !store.has(&h).unwrap_or(false) {
+            store.put(&h, &m.data)?;
         }
         media.insert(h);
     }
@@ -465,7 +466,8 @@ impl Hub {
         let Some(c) = self.conns.get(&conn) else { return };
         let (deck, client) = (c.deck.clone(), c.client);
         let Some(d) = self.decks.get_mut(&deck) else { return };
-        let mut gate = DeckGate { persist: &mut d.persist, media: &mut d.media, store: &*self.cfg.media, local: self.cfg.serve_media };
+        let store = self.cfg.media_for(&deck);
+        let mut gate = DeckGate { persist: &mut d.persist, media: &mut d.media, store: &*store, local: self.cfg.serve_media };
         let outs = d.server.receive_with(client, msg, &mut gate);
         for o in &outs {
             if let Outgoing::All(ServerMsg::Changes(a)) = o {
@@ -506,7 +508,13 @@ impl Hub {
     /// Tell everyone in `deck` who is there.
     fn people(&mut self, deck: &str) {
         let Some(d) = self.decks.get(deck) else { return };
-        let people = d.server.people();
+        // Who each one is to the app that signed them in (two tabs of one person: one `sub`).
+        let mut people = d.server.people();
+        for p in &mut people {
+            if let Some(e) = d.who.get(&p.id) {
+                p.sub = e.id.clone();
+            }
+        }
         self.deliver(deck, vec![Outgoing::All(ServerMsg::People { people })]);
     }
 
@@ -653,7 +661,7 @@ impl Deck {
             if h == EMPTY_HASH {
                 continue;
             }
-            let b = cfg.media.get(&h)?.ok_or_else(|| format!("picture {h} ({}) isn't in the media store", m.name))?;
+            let b = cfg.media_for(deck).get(&h)?.ok_or_else(|| format!("picture {h} ({}) isn't in the media store", m.name))?;
             m.data = std::sync::Arc::new(b);
         }
         doc.set_id_space(None);

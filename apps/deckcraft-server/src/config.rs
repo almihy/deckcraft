@@ -60,6 +60,8 @@ pub struct Config {
     pub data: PathBuf,
     pub storage: Arc<dyn Storage>,
     pub media: Arc<dyn MediaStore>,
+    /// The media store over HTTP (`DECKCRAFT_MEDIA_URL`): its requests name the deck.
+    pub media_http: Option<Arc<HttpStore>>,
     /// Whether this server answers `GET`/`PUT /media/{sha256}` itself (its media store is local).
     pub serve_media: bool,
     /// A version is saved this often while a deck is edited.
@@ -86,6 +88,14 @@ fn secs(name: &str, default: u64) -> Result<Duration, String> {
 }
 
 impl Config {
+    /// The media store for `deck`'s pictures (over HTTP, its requests name the deck).
+    pub fn media_for(&self, deck: &str) -> Arc<dyn MediaStore> {
+        match &self.media_http {
+            Some(h) => Arc::new(h.for_deck(deck)),
+            None => self.media.clone(),
+        }
+    }
+
     /// From the environment.
     pub fn from_env() -> Result<Config, String> {
         let secret = env("DECKCRAFT_SESSION_SECRET").ok_or("DECKCRAFT_SESSION_SECRET isn't set: it signs session tokens")?;
@@ -99,14 +109,15 @@ impl Config {
             }
             None => Arc::new(DirStorage::new(data.join("decks"))?),
         };
-        let (media, serve_media): (Arc<dyn MediaStore>, bool) = match env("DECKCRAFT_MEDIA_URL") {
+        let (media, media_http, serve_media): (Arc<dyn MediaStore>, _, bool) = match env("DECKCRAFT_MEDIA_URL") {
             Some(url) => {
                 let token = env("DECKCRAFT_MEDIA_TOKEN")
                     .or_else(|| env("DECKCRAFT_STORAGE_TOKEN"))
                     .ok_or("DECKCRAFT_MEDIA_URL needs DECKCRAFT_MEDIA_TOKEN")?;
-                (Arc::new(HttpStore::new(&url, &token)), false)
+                let store = Arc::new(HttpStore::new(&url, &token));
+                (store.clone(), Some(store), false)
             }
-            None => (Arc::new(DirStore::new(data.join("media"))?), true),
+            None => (Arc::new(DirStore::new(data.join("media"))?), None, true),
         };
         let save_every = match env("DECKCRAFT_SAVE_MINUTES") {
             Some(v) => Duration::from_secs_f64(v.trim().parse::<f64>().map_err(|_| format!("DECKCRAFT_SAVE_MINUTES={v} isn't a number"))? * 60.0),
@@ -122,6 +133,7 @@ impl Config {
             data,
             storage,
             media,
+            media_http,
             serve_media,
             save_every,
             linger: secs("DECKCRAFT_LINGER_SECONDS", 600)?,

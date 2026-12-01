@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>DeckCraft live: presence on the session server</title>
+<style>html,body{margin:0;height:100%;background:#1b1b1b;font:12px system-ui;color:#ccc}
+.row{display:flex;height:100%}.pane{flex:1;display:flex;flex-direction:column;border-right:2px solid #444;min-width:0}
+.bar{padding:4px 8px;background:#2b2b2b;display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-height:24px}.bar b{color:#fff}
+.state{padding:1px 6px;border-radius:8px;background:#444}.state.live{background:#1e6b33;color:#fff}.state.offline{background:#7a5b12;color:#fff}
+.who{display:inline-flex;align-items:center;gap:4px;padding:1px 6px 1px 2px;border-radius:10px;background:#333;cursor:pointer;border:1px solid transparent}
+.who.on{border-color:#fff}.dot{width:14px;height:14px;border-radius:7px;display:inline-block}
+iframe{flex:1;border:0;width:100%}</style></head>
+<body><div class="row" id="row"></div>
+<script>
+// The demo page plays the host (Arqiflow's part): each editor gets its own token (tokens.json,
+// minted by mint.sh) and joins deck "demo". The bar shows deckcraft:session's people: their
+// colour, the slide each is on (its position in the deck is the host's to know; here its id) and
+// whether this pane follows them; clicking someone sends deckcraft:follow (again: stop).
+const q = new URLSearchParams(location.search);
+const server = q.get("server") || "ws://127.0.0.1:8792/live";
+const who = (q.get("who") || "A,B").split(",");
+fetch("tokens.json").then(r => r.json()).then(tokens => {
+  const row = document.getElementById("row");
+  who.forEach((w, i) => {
+    const pane = document.createElement("div"); pane.className = "pane";
+    pane.innerHTML = `<div class="bar"><b>${w}</b><span class="state">loading</span><span class="people"></span></div><iframe></iframe>`;
+    row.appendChild(pane);
+    const frame = pane.querySelector("iframe"), state = pane.querySelector(".state"), people = pane.querySelector(".people");
+    let following = null;
+    addEventListener("message", e => {
+      if (e.source !== frame.contentWindow || e.origin !== location.origin) return;
+      const m = e.data || {};
+      if (m.type === "deckcraft:ready") frame.contentWindow.postMessage({ type: "deckcraft:join", url: server, token: tokens[w] }, location.origin);
+      if (m.type !== "deckcraft:session") return;
+      state.textContent = m.state; state.className = "state " + m.state;
+      following = m.following;
+      people.replaceChildren(...(m.people || []).map(p => {
+        const el = document.createElement("span");
+        el.className = "who" + (p.id === m.following ? " on" : "");
+        el.title = `${p.name} (${p.sub}, client ${p.id}) on slide ${p.slideId ?? "-"}, selected [${p.selection.join(", ")}]`;
+        el.innerHTML = `<span class="dot" style="background:${p.color}"></span>${p.name}${p.id === m.you ? " (you)" : ""} · slide ${p.slideId ?? "-"}${p.id === m.following ? " · following" : ""}`;
+        if (p.id !== m.you) el.onclick = () => frame.contentWindow.postMessage({ type: "deckcraft:follow", id: following === p.id ? null : p.id }, location.origin);
+        return el;
+      }));
+    });
+    setTimeout(() => { frame.src = "editor.html?host=parent"; }, i * 1500);
+  });
+});
+</script></body></html>

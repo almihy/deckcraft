@@ -34,6 +34,7 @@ fn config(data: &std::path::Path) -> Config {
         data: data.to_path_buf(),
         storage: Arc::new(DirStorage::new(data.join("decks")).unwrap()),
         media: Arc::new(DirStore::new(data.join("media")).unwrap()),
+        media_http: None,
         serve_media: true,
         save_every: Duration::from_secs(300),
         linger: Duration::from_secs(120),
@@ -531,4 +532,38 @@ fn presence_is_passed_on_never_journaled_and_a_full_line_just_misses_it() {
     }
     assert_eq!(hub.open_decks(), vec![("deck-6".to_string(), 3)], "still in");
     drop(rx);
+}
+
+#[test]
+fn people_carry_who_signed_them_in_and_two_tabs_of_one_person_share_it() {
+    let data = dir("subs");
+    let mut hub = Hub::new(config(&data));
+    let (l1, _) = joined(&mut hub, 1, "deck-7", "u-ada");
+    let (_l2, _) = joined(&mut hub, 2, "deck-7", "u-ada");
+    let (_l3, _) = joined(&mut hub, 3, "deck-7", "u-bo");
+    let people = l1.messages().into_iter().rev().find_map(|m| if let ServerMsg::People { people } = m { Some(people) } else { None }).unwrap();
+    let subs: Vec<&str> = people.iter().map(|p| p.sub.as_str()).collect();
+    assert_eq!(subs, vec!["u-ada", "u-ada", "u-bo"], "two tabs, one person: two ids, one sub");
+    assert_ne!(people[0].id, people[1].id);
+}
+
+#[test]
+fn the_servers_requests_to_an_outside_media_store_name_the_deck() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut buf = [0u8; 4096];
+        let n = s.read(&mut buf).unwrap_or(0);
+        s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        String::from_utf8_lossy(&buf[..n]).to_string()
+    });
+    let mut cfg = config(&dir("outside-media"));
+    cfg.media_http = Some(Arc::new(HttpStore::new(&base, "service-token")));
+    let h = deckcraft_collab::media::hash(b"a picture");
+    assert_eq!(cfg.media_for("deck-m").get(&h).unwrap(), None);
+    let seen = server.join().unwrap();
+    assert!(seen.starts_with(&format!("GET /media/{h}?deck=deck-m ")), "{seen}");
 }

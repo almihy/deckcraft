@@ -191,7 +191,7 @@ docker build -f apps/deckcraft-server/Dockerfile -t deckcraft-server .
 | `DECKCRAFT_LISTEN` | `0.0.0.0:8792` | Address and port |
 | `DECKCRAFT_DATA_DIR` | `data` | Session journals; decks and media too when they are kept locally |
 | `DECKCRAFT_STORAGE_URL`, `DECKCRAFT_STORAGE_TOKEN` | decks in `{data}/decks` | Deck storage over HTTP: `GET {url}/decks/{deck}/current` (the `.deckcraft`; `404`: a new deck) and `POST {url}/decks/{deck}/versions` (multipart: `editors`, JSON `[{id, name}]` of who edited since the last version, and `file`), with `Authorization: Bearer {token}` |
-| `DECKCRAFT_MEDIA_URL`, `DECKCRAFT_MEDIA_TOKEN` | media in `{data}/media`, served by this server | Media store over HTTP: `GET`/`PUT {url}/media/{sha256}` with the bearer token |
+| `DECKCRAFT_MEDIA_URL`, `DECKCRAFT_MEDIA_TOKEN` | media in `{data}/media`, served by this server | Media store over HTTP: `GET`/`PUT {url}/media/{sha256}?deck={deck}` (and `HEAD` to check) with the bearer token; the deck is named so a store keeping pictures per owner knows whose they are |
 | `DECKCRAFT_SAVE_MINUTES` | `5` | A version this often while a deck is edited |
 | `DECKCRAFT_LINGER_SECONDS` | `600` | A deck nobody is in stays in memory this long, then it is saved and unloaded (its session stays on disk) |
 | `DECKCRAFT_KEEP_SESSION_DAYS` | `30` | An unloaded deck's session files stay this long: someone away that long still comes back into the same session with their offline edits; after it, into a new one (they are told what couldn't be kept) |
@@ -205,7 +205,7 @@ One port carries everything:
   with the token in it (browsers can't set headers on a WebSocket); messages are binary (a version
   byte, then postcard; JSON text is read too). The server answers `Welcome` (the deck as a snapshot,
   or the batches missed when resuming, then everyone's `Presence`), then `Changes`, `Reject`,
-  `People` (`[{id, name, role, color}]`, whenever someone joins or leaves), `Presence` (someone's
+  `People` (`[{id, name, role, color, sub}]`, whenever someone joins or leaves: `id` per connection, `sub` the token's person, the same for two tabs of one person), `Presence` (someone's
   slide, pointer, selection, view and text caret), `Pong`; `Refused` when the token or the
   session says no. Clients ping every 15 s; a connection silent for 45 s, sending over 100
   messages a second (400 at once), or more than 64 MiB in one message is closed. Presence counts

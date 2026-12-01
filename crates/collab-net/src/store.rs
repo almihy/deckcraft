@@ -137,13 +137,22 @@ pub struct HttpStore {
     base: String,
     token: Mutex<String>,
     agent: ureq::Agent,
+    /// The deck the media belong to, named in every request (`?deck=`), for a store that keeps
+    /// them per owner.
+    deck: Option<String>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl HttpStore {
     pub fn new(base: &str, token: &str) -> HttpStore {
         let config = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(300))).http_status_as_error(false).build();
-        HttpStore { base: base.trim_end_matches('/').to_string(), token: Mutex::new(token.to_string()), agent: config.into() }
+        HttpStore { base: base.trim_end_matches('/').to_string(), token: Mutex::new(token.to_string()), agent: config.into(), deck: None }
+    }
+
+    /// The same store, its requests naming `deck` (`{base}/media/{sha256}?deck={deck}`).
+    pub fn for_deck(&self, deck: &str) -> HttpStore {
+        let token = self.token.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        HttpStore { base: self.base.clone(), token: Mutex::new(token), agent: self.agent.clone(), deck: Some(deck.to_string()) }
     }
 
     /// Use `token` from now on (tokens are short-lived).
@@ -152,7 +161,11 @@ impl HttpStore {
     }
 
     fn url(&self, h: &str) -> String {
-        format!("{}/media/{h}", self.base)
+        // Deck ids are letters, digits, `-` and `_`: nothing to escape.
+        match &self.deck {
+            Some(d) => format!("{}/media/{h}?deck={d}", self.base),
+            None => format!("{}/media/{h}", self.base),
+        }
     }
 
     fn auth(&self) -> String {

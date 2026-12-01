@@ -166,14 +166,17 @@ pub enum ServerMsg {
     },
 }
 
-/// Someone in a session: their client id, the name others see, what they may do and their colour
-/// (`#RRGGBB`, from [`PEOPLE`]).
+/// Someone in a session: their client id (one per connection: one person in two tabs is two),
+/// the name others see, what they may do, their colour (`#RRGGBB`, from [`PEOPLE`]) and who they
+/// are to the app that signed them in (its id for the person, the token's `sub`; empty when the
+/// session server doesn't sign people in).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Person {
     pub id: u32,
     pub name: String,
     pub role: Access,
     pub color: String,
+    pub sub: String,
 }
 
 /// The colours the server hands out, the first one nobody in the session has (FigCraft's

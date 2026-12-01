@@ -35,6 +35,10 @@ list (author, source, license) is in ATTRIBUTION.md.
   commit), Copyright (c) 2026 ArtCraft Team and the FigCraft contributors, MIT OR Apache-2.0; cut
   to document sync, with media by content hash and token sign-in (each file says what it was
   adapted from).
+- Presence in a live session (crates/collab message types and palette, crates/collab-net's
+  throttle, the engine's following and crates/ui-egui/src/canvas/live.rs's pointers and name
+  tags) is adapted from FigCraft (same repository and commit), Copyright (c) 2026 ArtCraft Team
+  and the FigCraft contributors, MIT OR Apache-2.0.
 - Lucide icon paths embedded in crates/engine/src/icon_data.rs (Insert › Icons), release 1.56.0,
   commit 440a1e1dfb1e712505308da46bead3c28b1f1398, https://github.com/lucide-icons/lucide.
   ISC License, Copyright (c) 2026 Lucide Icons and Contributors. Icons Lucide derives from Feather
@@ -83,6 +87,10 @@ list (author, source, license) is in ATTRIBUTION.md.
 
 Code dependencies
 
+- The session client's and server's TLS (wss://, https:// media and storage) uses rustls
+  (Apache-2.0 OR ISC OR MIT) with ring (Apache-2.0 AND ISC) and rustls-webpki (ISC), unmodified;
+  its trusted roots come from webpki-roots, Mozilla's CA certificate list under the Community Data
+  License Agreement Permissive 2.0 (CDLA-Permissive-2.0).
 - symphonia (audio decoding for MP3, AAC, ALAC, FLAC, Vorbis, WAV, AIFF, CAF) is used unmodified
   under the Mozilla Public License 2.0; its source is available at
   https://github.com/pdeljanov/Symphonia.

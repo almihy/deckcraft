@@ -13,8 +13,16 @@
 //! - `deckcraft:leave`: leave the session (the presentation stays as it is).
 //! - `deckcraft:offline` `{ offline }`: work offline (`true`) or connect again (`false`); edits
 //!   made meanwhile go out when it is back.
-//! - To the page, `deckcraft:session` `{ state, reason?, people }` whenever it changes: `state` is
-//!   `connecting`, `live`, `offline` or `refused`; `people` `[{ id, name, role }]` while live.
+//! - `deckcraft:follow` `{ id }`: follow that person (their client id: the canvas goes to their
+//!   slide and view as they move); `{ id: null }` stops (so do Escape, zooming, or going to
+//!   another slide yourself). The engine's `collab.follow`.
+//! - To the page, `deckcraft:session` `{ state, reason?, people, you, following }` whenever it
+//!   changes, at most ten times a second: `state` is `connecting`, `live`, `offline` or
+//!   `refused`; `people` `[{ id, sub, name, role, color, slideId, selection }]` while live (`id`
+//!   the client id, one per tab; `sub` and `name` the person as the token names them; `color`
+//!   `#RRGGBB` from the server, `slideId` the slide each one is on or `null`, `selection` the ids
+//!   of the shapes they selected there: for the host's own slide list); `you` is this person's id;
+//!   `following` whom this canvas follows (or `null`).
 //!
 //! Without a host page, `?collab=ws://…&token=…` joins directly. `&undo=snapshot` keeps the
 //! engine's own snapshot undo (to show what it does to others' edits).
@@ -23,9 +31,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use deckcraft_collab_net::{Config, Peer, Status, WebLink};
+use std::time::Duration;
+
+use deckcraft_collab_net::{Config, Peer, Status, Throttle, WebLink};
 use deckcraft_engine::Session;
-use deckcraft_engine::collab::{ClientMsg, Hello, ServerMsg};
+use deckcraft_engine::collab::{ClientMsg, Hello, Presence, ServerMsg};
+use serde_json::{Value, json};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast as _, JsValue};
 use web_time::Instant;
@@ -55,13 +66,20 @@ impl Peer for SessionPeer<'_> {
     fn media_arrived(&mut self, hash: &str, bytes: Arc<Vec<u8>>) -> bool {
         self.0.collab_media_arrived(hash, bytes)
     }
+    fn presence(&mut self) -> Option<Presence> {
+        self.0.collab_presence()
+    }
 }
+
+/// `deckcraft:session` goes to the page at most this often.
+const SESSION_INTERVAL: Duration = Duration::from_millis(100);
 
 /// What the page asked for.
 enum Request {
     Join { url: String, token: String, media: Option<String> },
     Leave,
     Offline(bool),
+    Follow(Option<u32>),
 }
 
 /// The page's messages and the session's link.
@@ -73,6 +91,9 @@ pub struct Collab {
     snapshot_undo: bool,
     ctx: egui::Context,
     _listener: Option<Closure<dyn Fn(web_sys::MessageEvent)>>,
+    /// What the page was last told, and the next telling held back to the pace.
+    told: Option<Value>,
+    telling: Throttle<Value>,
 }
 
 fn get(v: &JsValue, key: &str) -> JsValue {
@@ -115,6 +136,7 @@ impl Collab {
                     }
                     "deckcraft:leave" => Request::Leave,
                     "deckcraft:offline" => Request::Offline(get(&data, "offline").as_bool().unwrap_or(true)),
+                    "deckcraft:follow" => Request::Follow(get(&data, "id").as_f64().filter(|v| v.fract() == 0.0 && *v >= 0.0).map(|v| v as u32)),
                     _ => return,
                 };
                 reqs.borrow_mut().push(req);
@@ -128,14 +150,56 @@ impl Collab {
         if let Some((url, token)) = direct {
             requests.borrow_mut().push(Request::Join { url, token, media: None });
         }
-        Collab { link: None, requests, parent, snapshot_undo, ctx, _listener: listener }
+        Collab { link: None, requests, parent, snapshot_undo, ctx, _listener: listener, told: None, telling: Throttle::new(SESSION_INTERVAL) }
     }
 
-    fn post(&self, status: &Status) {
+    fn post(&self, v: &Value) {
         let Some((parent, origin)) = &self.parent else { return };
-        let Ok(v) = serde_wasm_value(status) else { return };
+        let Ok(v) = serde_wasm_value(v) else { return };
         let _ = js_sys::Reflect::set(&v, &JsValue::from_str("type"), &JsValue::from_str("deckcraft:session"));
         let _ = parent.post_message(&v, origin);
+    }
+
+    /// What the page hears: the link's status, with where each person is.
+    fn telling(status: &Status, session: &Session) -> Value {
+        let live = session.collab();
+        let you = live.and_then(|l| l.client.as_ref()).map(|c| c.id());
+        let mine = session.collab_presence();
+        let people: Vec<Value> = status
+            .people
+            .iter()
+            .map(|p| {
+                let here = if Some(p.id) == you { mine.as_ref() } else { live.and_then(|l| l.presence.get(&p.id)) };
+                json!({
+                    "id": p.id,
+                    "sub": p.sub,
+                    "name": p.name,
+                    "role": p.role,
+                    "color": p.color,
+                    "slideId": here.and_then(|h| h.slide),
+                    "selection": here.map(|h| h.selection.clone()).unwrap_or_default(),
+                })
+            })
+            .collect();
+        json!({"state": status.state, "reason": status.reason, "people": people, "you": you, "following": session.collab_following()})
+    }
+
+    /// Tell the page what changed, at most every [`SESSION_INTERVAL`] (the latest goes).
+    fn tell(&mut self, v: Value) {
+        let now = Instant::now();
+        if self.told.as_ref() != Some(&v)
+            && let Some(v) = self.telling.offer(v, now)
+        {
+            self.post(&v);
+            self.told = Some(v);
+        }
+        if let Some(v) = self.telling.take_due(now) {
+            self.post(&v);
+            self.told = Some(v);
+        }
+        if let Some(due) = self.telling.due() {
+            self.ctx.request_repaint_after(due.saturating_duration_since(now));
+        }
     }
 
     /// Do what the page asked, hand the link what arrived and send what the engine has.
@@ -173,14 +237,21 @@ impl Collab {
                         link.hold(&mut SessionPeer(session), off);
                     }
                 }
+                Request::Follow(who) => {
+                    if let Err(e) = session.execute("collab.follow", &json!({ "client": who })) {
+                        log::warn!("collab: can't follow: {e}");
+                    }
+                }
             }
         }
         let Some((_, link)) = &mut self.link else { return };
         link.pump(&mut SessionPeer(session));
         if let Some(s) = link.status_change() {
             log::info!("collab: {:?} {}", s.state, session.collab_status());
-            self.post(&s);
         }
+        let status = link.status();
+        let v = Collab::telling(&status, session);
+        self.tell(v);
         if let Some(due) = self.link.as_ref().and_then(|(_, l)| l.deadline()) {
             self.ctx.request_repaint_after(due.saturating_duration_since(Instant::now()));
         }
@@ -191,7 +262,10 @@ impl Collab {
             link.close();
             session.collab_end();
             let status = Status { state: deckcraft_collab_net::State::Offline, reason: Some("left".into()), people: vec![] };
-            self.post(&status);
+            let v = Collab::telling(&status, session);
+            self.told = Some(v.clone());
+            self.telling = Throttle::new(SESSION_INTERVAL);
+            self.post(&v);
         }
     }
 }

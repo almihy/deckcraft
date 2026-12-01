@@ -330,6 +330,7 @@ impl Server {
                 name: n.clone(),
                 role: self.limited.get(id).copied().unwrap_or_default(),
                 color: self.colors.get(id).cloned().unwrap_or_default(),
+                sub: String::new(),
             })
             .collect()
     }
