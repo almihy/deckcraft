@@ -71,6 +71,19 @@ impl Session {
         })
     }
 
+    /// Set picture `id`'s crop (left, top, right, bottom fractions) during a crop drag.
+    pub(super) fn set_crop(&mut self, id: ShapeId, crop: [f64; 4]) -> Result<()> {
+        self.edit(|doc, sel| {
+            let list = crate::shapes_mut(doc, sel).ok_or_else(|| cmd::bad("tool", "no slide"))?;
+            if let Some(sh) = deckcraft_model::find_shape_mut(list, id)
+                && let ShapeKind::Picture { fill } = &mut sh.kind
+            {
+                fill.crop = crop;
+            }
+            Ok(())
+        })
+    }
+
     pub(super) fn set_xfrm_cmd(&mut self, id: ShapeId, x: Xfrm) -> Result<Value> {
         self.execute("shape.setBounds", &json!({"id": id, "x": x.x, "y": x.y, "w": x.w, "h": x.h}))?;
         if x.flip_h || x.flip_v {

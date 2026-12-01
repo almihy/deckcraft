@@ -192,6 +192,21 @@ enum Drag {
         base: Vec<f64>,
         orig: Xfrm,
     },
+    /// A crop handle of the picture in crop mode: the box changes and the picture stays where it is.
+    Crop {
+        id: ShapeId,
+        handle: u8,
+        orig: Xfrm,
+        crop: [f64; 4],
+        start: Point,
+    },
+    /// The picture in crop mode dragged by its body: it moves inside the crop, which stays where it is.
+    CropPan {
+        id: ShapeId,
+        orig: Xfrm,
+        crop: [f64; 4],
+        start: Point,
+    },
     Marquee {
         start: Point,
         add: bool,
@@ -289,6 +304,9 @@ pub struct ToolState {
     pub guides_visible: bool,
     /// Pressure from the pointer event being handled, if the device reported one.
     pressure: Option<f32>,
+    /// The picture in crop mode (Picture Format › Crop): its handles crop instead of resizing, and dragging it moves
+    /// the picture inside its crop.
+    pub crop: Option<ShapeId>,
 }
 
 impl ToolState {
@@ -306,10 +324,63 @@ impl ToolState {
         })
     }
 
+    /// The picture in crop mode, while it is still the one selected shape and still a picture.
+    pub fn cropping(&self, st: &crate::DocState) -> Option<ShapeId> {
+        self.crop.filter(|id| {
+            st.selection.shapes.as_slice() == [*id]
+                && st.selection.text.is_none()
+                && st.shape(*id).is_some_and(|sh| matches!(sh.kind, ShapeKind::Picture { .. }))
+        })
+    }
+
     /// A freeform path is being drawn (Enter/Escape/double-click finish it).
     pub fn drawing_freeform(&self) -> bool {
         matches!(self.drag, Some(Drag::Freeform { .. }))
     }
+}
+
+/// The crop a crop handle gives: `orig` is the box at the press with `crop` (left, top, right, bottom fractions of the
+/// picture) and `nx` the box the handle has made. The edges the handle moved crop in or out by what they moved, so the
+/// picture stays where it is drawn. `None` when the box flipped or closed up.
+pub fn crop_for(orig: &Xfrm, crop: [f64; 4], nx: &Xfrm, handle: u8) -> Option<[f64; 4]> {
+    if nx.flip_h != orig.flip_h || nx.flip_v != orig.flip_v || nx.w < 1.0 || nx.h < 1.0 {
+        return None;
+    }
+    let [l, t, r, b] = crop;
+    let (kept_w, kept_h) = (1.0 - l - r, 1.0 - t - b);
+    if kept_w <= 1e-6 || kept_h <= 1e-6 {
+        return None;
+    }
+    // The whole picture's size: the box is the part the crop keeps.
+    let (pw, ph) = (orig.w / kept_w, orig.h / kept_h);
+    let (dw, dh) = ((orig.w - nx.w) / pw, (orig.h - nx.h) / ph);
+    let mut out = crop;
+    match handle {
+        0 | 6 | 7 => out[0] = l + dw,
+        2..=4 => out[2] = r + dw,
+        _ => {}
+    }
+    match handle {
+        0..=2 => out[1] = t + dh,
+        4..=6 => out[3] = b + dh,
+        _ => {}
+    }
+    out.iter().all(|v| v.is_finite()).then_some(out)
+}
+
+/// The crop after dragging the picture by `d` (slide points) inside a crop box `orig`: it moves with the pointer in the
+/// box's own (rotated, flipped) frame.
+pub fn crop_panned(orig: &Xfrm, crop: [f64; 4], d: Vec2) -> Option<[f64; 4]> {
+    let [l, t, r, b] = crop;
+    let (kept_w, kept_h) = (1.0 - l - r, 1.0 - t - b);
+    if kept_w <= 1e-6 || kept_h <= 1e-6 || orig.w <= 1e-6 || orig.h <= 1e-6 {
+        return None;
+    }
+    let local = Affine::rotate(-orig.rot.to_radians()) * Point::new(d.x, d.y);
+    let dx = if orig.flip_h { -local.x } else { local.x } / (orig.w / kept_w);
+    let dy = if orig.flip_v { -local.y } else { local.y } / (orig.h / kept_h);
+    let out = [l - dx, t - dy, r + dx, b + dy];
+    out.iter().all(|v| v.is_finite()).then_some(out)
 }
 
 /// Handle positions in slide coordinates for a box (8 resize + rotate).
@@ -390,5 +461,63 @@ mod tests {
         let n = resize_box(&o, 4, Vec2::new(-10.0, 30.0), false, false);
         let anchor2 = n.affine() * Point::new(0.0, 0.0);
         assert!((anchor - anchor2).hypot() < 1e-6, "{anchor:?} {anchor2:?}");
+    }
+
+    #[test]
+    fn a_crop_handle_moves_only_its_edge_of_the_crop_and_keeps_the_picture_in_place() {
+        let o = Xfrm::new(100.0, 100.0, 200.0, 100.0);
+        // The right edge in by 50: a quarter of the picture's width more is cropped from the right.
+        let nx = resize_box(&o, 3, Vec2::new(-50.0, 0.0), false, false);
+        let c = crop_for(&o, [0.0; 4], &nx, 3).unwrap();
+        assert!((c[2] - 0.25).abs() < 1e-9 && c[0] == 0.0 && c[1] == 0.0 && c[3] == 0.0, "{c:?}");
+        // Already cropped by half on the left, the picture is twice the box: 50 points are an eighth of it.
+        let c = crop_for(&o, [0.5, 0.0, 0.0, 0.0], &resize_box(&o, 7, Vec2::new(50.0, 0.0), false, false), 7).unwrap();
+        assert!((c[0] - 0.625).abs() < 1e-9, "{c:?}");
+        // Out past the picture's edge pads it, as PowerPoint's outward crop does.
+        let c = crop_for(&o, [0.0; 4], &resize_box(&o, 5, Vec2::new(0.0, 20.0), false, false), 5).unwrap();
+        assert!(c[3] < 0.0, "{c:?}");
+        assert!(crop_for(&o, [0.0; 4], &resize_box(&o, 3, Vec2::new(-250.0, 0.0), false, false), 3).is_none(), "a flip is no crop");
+        // Dragging the picture right shows more of its left side.
+        let c = crop_panned(&o, [0.25, 0.0, 0.25, 0.0], Vec2::new(40.0, 0.0)).unwrap();
+        assert!(c[0] < 0.25 && c[2] > 0.25 && (c[0] + c[2] - 0.5).abs() < 1e-9, "{c:?}");
+    }
+
+    #[test]
+    fn crop_mode_turns_the_handles_into_crop_handles_until_escape() {
+        const PNG: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf,
+            0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60,
+            0x82,
+        ];
+        let mut s = Session::with_new();
+        let data = cmd::base64_encode(PNG);
+        let id = s.execute("insert.picture", &json!({"data": data, "name": "a.png", "rect": [100.0, 100.0, 200.0, 100.0]})).unwrap()["id"].clone();
+        s.execute("edit.deselect", &json!({})).unwrap();
+        assert_eq!(s.execute("picture.cropMode", &json!({"id": id})).unwrap()["cropping"], id, "entering selects the picture");
+        let ev = |kind, x, y| PointerEvent { kind, x, y, tol: 4.0, ..Default::default() };
+        // The right handle drawn in 50 points.
+        s.pointer(ev(PointerKind::Down, 300.0, 150.0)).unwrap();
+        s.pointer(ev(PointerKind::Drag, 250.0, 150.0)).unwrap();
+        s.pointer(ev(PointerKind::Up, 250.0, 150.0)).unwrap();
+        let picture = |s: &Session| {
+            let st = s.doc().unwrap();
+            let sh = st.shapes().iter().find(|sh| json!(sh.id) == id).unwrap().clone();
+            let ShapeKind::Picture { fill } = &sh.kind else { panic!("a picture") };
+            (sh.xfrm.unwrap(), fill.crop)
+        };
+        let (x, crop) = picture(&s);
+        assert!((x.w - 150.0).abs() < 1e-6 && (x.x - 100.0).abs() < 1e-6, "{x:?}");
+        assert!((crop[2] - 0.25).abs() < 1e-6, "{crop:?}");
+        assert_eq!(s.doc().unwrap().history.undo.last().map(|e| e.label.as_str()), Some("Crop"));
+        assert!(s.tool.cropping(s.doc().unwrap()).is_some(), "still cropping after a drag");
+        s.key("Escape", Mods::default()).unwrap();
+        assert!(s.tool.cropping(s.doc().unwrap()).is_none(), "Esc leaves crop mode");
+        // Out of crop mode the same handle resizes again: the crop stays.
+        s.pointer(ev(PointerKind::Down, 250.0, 150.0)).unwrap();
+        s.pointer(ev(PointerKind::Drag, 280.0, 150.0)).unwrap();
+        s.pointer(ev(PointerKind::Up, 280.0, 150.0)).unwrap();
+        assert!((picture(&s).1[2] - 0.25).abs() < 1e-6);
+        assert!(s.execute("picture.cropMode", &json!({"id": 999_999})).is_err());
     }
 }

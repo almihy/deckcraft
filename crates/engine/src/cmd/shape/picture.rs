@@ -14,6 +14,37 @@ pub(super) fn crop(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+pub(super) fn crop_mode(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "picture.cropMode";
+    let on = bool_param(p, "on").unwrap_or_else(|| s.doc().ok().and_then(|st| s.tool.cropping(st)).is_none());
+    if !on {
+        s.tool.crop = None;
+        return Ok(json!({"cropping": null}));
+    }
+    let st = s.doc()?;
+    let id = match crate::cmd::id_param(p, "id", CMD)? {
+        Some(id) => id,
+        None => match st.selection.shapes.as_slice() {
+            [one] => *one,
+            _ => return Err(bad(CMD, "select one picture")),
+        },
+    };
+    let sh = st.shape(id).ok_or_else(|| bad(CMD, format!("no shape {id}")))?;
+    if !matches!(sh.kind, deckcraft_model::ShapeKind::Picture { .. }) {
+        return Err(bad(CMD, "only a picture can be cropped"));
+    }
+    if sh.locked {
+        return Err(bad(CMD, "the picture is locked"));
+    }
+    s.select(|_, sel| {
+        sel.shapes = vec![id];
+        sel.text = None;
+        sel.cells = None;
+    })?;
+    s.tool.crop = Some(id);
+    Ok(json!({"cropping": id}))
+}
+
 pub(super) fn picture_adjust(s: &mut Session, p: &Value) -> Result<Value> {
     edit_shapes(s, p, "picture.adjust", |sh| {
         if let deckcraft_model::ShapeKind::Picture { fill } = &mut sh.kind {

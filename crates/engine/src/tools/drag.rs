@@ -70,6 +70,18 @@ impl Session {
                     self.set_xfrm(*tid, target_nx)?;
                 }
             }
+            Drag::Crop { id, handle, orig, crop, start } => {
+                let nx = resize_box(&orig, handle, p - start, false, false);
+                if let Some(c) = super::crop_for(&orig, crop, &nx, handle) {
+                    self.set_xfrm(id, nx)?;
+                    self.set_crop(id, c)?;
+                }
+            }
+            Drag::CropPan { id, orig, crop, start } => {
+                if let Some(c) = super::crop_panned(&orig, crop, p - start) {
+                    self.set_crop(id, c)?;
+                }
+            }
             Drag::LineEnd { id, end, orig } => {
                 let a = orig.affine();
                 let (p0, p1) = (a * Point::new(0.0, 0.0), a * Point::new(orig.w, orig.h));

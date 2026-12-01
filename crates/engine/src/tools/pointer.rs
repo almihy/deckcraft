@@ -336,6 +336,29 @@ impl Session {
             self.tool.edit_points = None;
             self.tool.edit_vertex = None;
         }
+        // Crop mode: the handles crop and the picture's body moves the picture inside the crop; a press anywhere else
+        // leaves crop mode and does what it would have done.
+        if let Some(cid) = self.doc().ok().and_then(|st| self.tool.cropping(st)) {
+            let st = self.doc()?;
+            let picture = st.shape(cid).and_then(|sh| match &sh.kind {
+                ShapeKind::Picture { fill } => Some((xfrm_of(&st.doc, &st.selection, sh), fill.crop)),
+                _ => None,
+            });
+            match (&hit, picture) {
+                (Some(Hit::Resize { id, handle }), Some((orig, crop))) if *id == cid => {
+                    let handle = *handle;
+                    self.begin("Crop");
+                    self.tool.drag = Some(Drag::Crop { id: cid, handle, orig, crop, start: p });
+                    return Ok(json!({"crop": handle}));
+                }
+                (Some(Hit::Shape { id, .. }), Some((orig, crop))) if *id == cid => {
+                    self.begin("Crop");
+                    self.tool.drag = Some(Drag::CropPan { id: cid, orig, crop, start: p });
+                    return Ok(json!({"crop": "move"}));
+                }
+                _ => self.tool.crop = None,
+            }
+        }
         let st = self.doc()?;
         match hit {
             Some(Hit::TableColumn { id, col }) => self.begin_table_border(id, true, col, p)?,

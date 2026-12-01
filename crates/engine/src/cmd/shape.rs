@@ -9,7 +9,7 @@ use deckcraft_model::{ColorRef, Effects, Fill, Geom, Line, ShapeId, ShapeStyle};
 use serde_json::{Value, json};
 
 use super::{
-    CommandSpec, NO_ID_SPACE, bad, bool_or, bool_param, cmd, color_param, color_value, edit_geometry, edit_shapes, f64_param, has_selection,
+    CommandSpec, NO_ID_SPACE, bad, bool_or, bool_param, cmd, color_param, color_value, edit_geometry, edit_shapes, f64_param, has_doc, has_selection,
     has_slide, id_param, ok, opt_usize_param, str_param, targets, usize_param, with_param, xfrm_of,
 };
 use crate::{Result, Session};
@@ -24,7 +24,7 @@ pub use appearance::quick_style_for;
 use appearance::{adjust, change, effects, fill, line, picture_props, quick_style, smooth_corners};
 pub use freeform::freeform_path;
 use freeform::{connect, freeform, ink_to_shape, sites};
-use picture::{crop, media_options, picture_adjust, picture_change, picture_reset};
+use picture::{crop, crop_mode, media_options, picture_adjust, picture_change, picture_reset};
 use size::{clamp_pos, clamp_side, flip, rotate, size_position};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -163,6 +163,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{left?: fraction 0..1, top?: fraction 0..1, right?: fraction 0..1, bottom?: fraction 0..1, ids?}",
             has_selection,
             crop
+        ),
+        cmd!(
+            noundo "picture.cropMode",
+            "Crop Mode",
+            ["Picture Format", "Size"],
+            None,
+            "{on?: bool (default: toggle), id?} → {cropping: id|null}: enter or leave crop mode for one picture (selecting it), where its handles crop and dragging it moves the picture inside the crop; Esc, Enter or a click elsewhere leaves it",
+            has_doc,
+            crop_mode
         ),
         cmd!(
             "picture.adjust",
