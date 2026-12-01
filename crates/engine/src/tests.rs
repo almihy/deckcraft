@@ -7764,3 +7764,36 @@ fn document_inspect_gives_the_themes_colours() {
     assert_eq!(colours.len(), 12);
     assert!(colours.iter().all(|c| c.as_str().is_some_and(|c| c.starts_with('#') && c.len() == 7)));
 }
+
+#[test]
+fn a_batch_changes_pictures_on_two_slides_and_one_undo_puts_both_back() {
+    let mut s = session();
+    let data = cmd::base64_encode(BATCH_PNG);
+    let a = s.execute("insert.picture", &json!({"data": data, "name": "a.png"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("picture.crop", &json!({"ids": [a], "left": 0.2})).unwrap();
+    s.execute("slide.new", &json!({"layout": "blank"})).unwrap();
+    let b = s.execute("insert.picture", &json!({"data": data, "name": "b.png"})).unwrap()["id"].as_u64().unwrap();
+    let media = |s: &Session, i: usize, id: u64| match &s.doc().unwrap().doc.slides[i].shape(ShapeId(id as u32)).unwrap().kind {
+        deckcraft_model::ShapeKind::Picture { fill } => (fill.media, fill.crop),
+        _ => panic!("not a picture"),
+    };
+    let was = (media(&s, 0, a), media(&s, 1, b));
+    let tags = |s: &Session, i: usize, id: u64| s.doc().unwrap().doc.slides[i].shape(ShapeId(id as u32)).unwrap().tags.clone();
+    s.execute(
+        "edit.batch",
+        &json!({"label": "Update blocks", "commands": [
+            {"cmd": "slide.go", "params": {"index": 0}},
+            {"cmd": "picture.change", "params": {"ids": [a], "data": data, "name": "a2.png", "keepCrop": true}},
+            {"cmd": "shape.tags", "params": {"id": a, "set": {"arqiflow:drawn": "x"}}},
+            {"cmd": "slide.go", "params": {"index": 1}},
+            {"cmd": "picture.change", "params": {"ids": [b], "data": data, "name": "b2.png", "keepCrop": true}},
+            {"cmd": "shape.tags", "params": {"id": b, "set": {"arqiflow:drawn": "y"}}},
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(media(&s, 0, a).1, was.0.1, "the crop kept");
+    assert_eq!((tags(&s, 0, a).len(), tags(&s, 1, b).len()), (1, 1), "both slides changed");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((tags(&s, 0, a).len(), tags(&s, 1, b).len()), (0, 0), "one Undo puts both slides back");
+    assert_eq!((media(&s, 0, a), media(&s, 1, b)), was);
+}
