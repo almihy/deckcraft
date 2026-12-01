@@ -58,7 +58,7 @@ animated GIF with one frame per slide. Other extensions are refused. Prints OUT.
     },
     Subcommand {
         name: "run",
-        usage: "run [--in FILE | --sample] [--cmd COMMAND[=PARAMS] | --cmd-file FILE]... [--save OUT] [--export OUT [--export-params JSON]] [--print]",
+        usage: "run [--in FILE | --sample | --join URL [--wait SECONDS]] [--cmd COMMAND[=PARAMS] | --cmd-file FILE]... [--save OUT] [--export OUT [--export-params JSON]] [--print]",
         summary: "run commands on a presentation, then save or export it",
         details: "Runs commands, in order, on one presentation: FILE with --in, the sample presentation with --sample,
 else a new one with an empty title slide. Then --save writes the presentation: .deckcraft keeps
@@ -85,6 +85,14 @@ File errors name the path; line-reading, JSON and command errors also name the l
     --cmd 'shape.insert={\"preset\":\"roundRect\",\"rect\":[80,160,320,120],\"text\":\"Revenue\"}' \\
     --cmd 'format.size={\"size\":28}' \\
     --save q3.deckcraft
+
+--join URL runs the commands in a live session (DeckCraft's session server, a ws:// or wss:// URL) as
+one of its participants, on the presentation everyone in it has: what they change goes out as one
+change (one step of undo) and everyone sees it at once. The session token is read from
+DECKCRAFT_JOIN_TOKEN, and pictures go through DECKCRAFT_JOIN_MEDIA (default: the session server's own
+address). It waits for the session to take the change (at most --wait seconds, 60), saves or exports
+if asked (pictures fetched first), and leaves. A command that fails, or a change the session
+refuses, ends it with an error and nothing changed.
 
 `deckcraft-cli commands` lists the command ids; `deckcraft-cli describe COMMAND` explains one and its
 parameters.

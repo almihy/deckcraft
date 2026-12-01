@@ -45,7 +45,11 @@ fn config(data: &std::path::Path) -> Config {
 }
 
 fn token(deck: &str, sub: &str, name: &str, role: &str) -> String {
-    token::sign(&Claims { deck: deck.into(), sub: sub.into(), name: name.into(), role: role.into(), exp: token::now_secs() + 600, agent: false }, SECRET).unwrap()
+    token::sign(
+        &Claims { deck: deck.into(), sub: sub.into(), name: name.into(), role: role.into(), exp: token::now_secs() + 600, agent: false },
+        SECRET,
+    )
+    .unwrap()
 }
 
 /// A participant as the engine holds one: the core client, its queue and its pictures.

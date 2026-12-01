@@ -5,6 +5,8 @@
 mod automation_args;
 
 mod help;
+#[cfg(not(target_arch = "wasm32"))]
+mod live;
 
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -563,9 +565,20 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut export = None;
     let mut export_params = json!({});
     let mut print = false;
+    let mut join: Option<String> = None;
+    let mut wait = std::time::Duration::from_secs(60);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--join" => join = Some(it.next().cloned().ok_or("--join needs a ws:// or wss:// URL")?),
+            "--wait" => {
+                let v = it.next().ok_or("--wait needs seconds")?;
+                let secs: f64 = v.parse().map_err(|_| format!("--wait {v}: not a number of seconds"))?;
+                if !(secs > 0.0 && secs <= 3600.0) {
+                    return Err("--wait takes 0 to 3600 seconds".into());
+                }
+                wait = std::time::Duration::from_secs_f64(secs);
+            }
             "--in" => input = Some(it.next().cloned().ok_or("--in needs a file")?),
             "--sample" => sample = true,
             "--cmd" => cmds.push(CommandSource::Inline(it.next().cloned().ok_or("--cmd needs COMMAND[=PARAMS]")?)),
@@ -591,13 +604,39 @@ fn run(args: &[String]) -> Result<(), String> {
         output_format(p)?;
     }
     let mut s = Session::new();
+    if join.is_some() && (input.is_some() || sample) {
+        return Err("--join runs on the session's presentation: leave out --in and --sample".into());
+    }
     open(&mut s, input.as_deref(), sample)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut joined = match &join {
+        Some(url) => {
+            let token = std::env::var("DECKCRAFT_JOIN_TOKEN").map_err(|_| "--join needs the session token in DECKCRAFT_JOIN_TOKEN")?;
+            let media = std::env::var("DECKCRAFT_JOIN_MEDIA").ok().filter(|m| !m.trim().is_empty());
+            Some(live::Joined::join(&mut s, url, &token, media.as_deref(), wait)?)
+        }
+        None => None,
+    };
     for source in cmds {
+        // A command that fails leaves the session with nothing sent: all of them or none.
         match source {
             CommandSource::Inline(command) => run_command(&mut s, &command, print)?,
             CommandSource::File(path) => run_command_file(&mut s, &path, print)?,
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(j) = joined.as_mut() {
+        j.finish(&mut s, save.is_some() || export.is_some(), wait)?;
+    }
+    let out = save_and_export(&mut s, save, export, export_params);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(j) = joined {
+        j.leave(&mut s);
+    }
+    out
+}
+
+fn save_and_export(s: &mut Session, save: Option<String>, export: Option<String>, mut export_params: Value) -> Result<(), String> {
     if let Some(p) = save {
         s.execute("file.saveAs", &json!({"path": p})).map_err(|e| e.to_string())?;
     }

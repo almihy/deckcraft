@@ -2492,8 +2492,10 @@ name = "deckcraft-cli"
 version = "0.20.0"
 dependencies = [
  "craft",
+ "deckcraft-collab-net",
  "deckcraft-engine",
  "deckcraft-mcp",
+ "deckcraft-server",
  "serde_json",
  "zip 3.0.0",
 ]
