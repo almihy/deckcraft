@@ -442,7 +442,8 @@ pub(crate) fn show_editor(app: &mut crate::SlideApp, ui: &mut Ui, space: &Canvas
 pub(crate) fn show_selection_ime(app: &mut crate::SlideApp, ui: &Ui, space: &CanvasSpace) {
     let ctx = ui.ctx();
     let viewport = ctx.viewport_id();
-    let blocked = crate::dialogs::modal_open(ctx) || app.palette_open || app.backstage_open() || app.opening.is_some() || focus::has_any(ctx);
+    let blocked =
+        crate::dialogs::modal_open(ctx) || app.palette_open || app.backstage_open() || app.opening.is_some() || !super::slide_has_keyboard(ctx);
     let target = app.session.active().filter(|_| !blocked).and_then(|st| {
         let id = match &st.selection.text {
             Some(edited) if !edited.notes => edited.shape,

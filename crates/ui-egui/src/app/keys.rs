@@ -50,12 +50,12 @@ impl SlideApp {
                     ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
                 }
                 // egui 0.37 carries a clipboard image as its own event; it inserts once.
-                egui::Event::PasteImage(image) if !focus::has_any(ctx) => {
+                egui::Event::PasteImage(image) if crate::canvas::slide_has_keyboard(ctx) => {
                     if let Err(error) = self.paste_picture(&image) {
                         self.set_status(error);
                     }
                 }
-                egui::Event::Text(text) if !focus::has_any(ctx) => {
+                egui::Event::Text(text) if crate::canvas::slide_has_keyboard(ctx) => {
                     if self.session.active().is_some_and(|d| d.selection.text.is_some() || d.selection.shapes.len() == 1)
                         && let Err(error) = self.session.type_text(&text)
                     {
@@ -65,7 +65,7 @@ impl SlideApp {
                 // The canvas composes for a selected shape (`text_host::show_selection_ime`): the first preedit starts
                 // editing it, and the framework editor takes the composition from there. A commit or deletion with
                 // nothing edited is a stale one and must not replace the shape's text.
-                egui::Event::Ime(egui::ImeEvent::Preedit { text, active_range_chars }) if !focus::has_any(ctx) => {
+                egui::Event::Ime(egui::ImeEvent::Preedit { text, active_range_chars }) if crate::canvas::slide_has_keyboard(ctx) => {
                     if self.session.active().is_some_and(|d| d.selection.text.is_none() && d.selection.shapes.len() == 1)
                         && let Err(error) = self.session.compose_text(&text, active_range_chars.map(|range| (range.start, range.end)))
                     {

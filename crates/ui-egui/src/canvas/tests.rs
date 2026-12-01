@@ -279,6 +279,41 @@ fn empty_bullet_preview_follows_click_type_enter_and_toggle() {
     assert!(deckcraft_engine::cmd::text::layout_for(st, st.selection.text.as_ref().unwrap()).unwrap().empty_bullets.is_empty());
 }
 
+/// Typing on a selected title replaces its text (as PowerPoint) while the slide canvas holds the focus, as it does after a
+/// click on the slide: the canvas's own focus is the slide having the keyboard, not a field taking the typing.
+#[test]
+fn typing_on_a_selected_title_replaces_its_text_with_the_canvas_focused() {
+    let mut h = harness();
+    h.state_mut().run("slide.new", json!({"layout": "title"})).unwrap();
+    h.run_steps(3);
+    let (id, x) = {
+        let st = h.state().session.active().unwrap();
+        let sh =
+            st.shapes().iter().find(|s| matches!(s.ph_type(), Some(deckcraft_model::PhType::CtrTitle | deckcraft_model::PhType::Title))).unwrap();
+        (sh.id, deckcraft_engine::cmd::xfrm_of(&st.doc, &st.selection, sh))
+    };
+    h.state_mut().run("text.edit", json!({"id": id, "at": [0, 0]})).unwrap();
+    h.state_mut().run("text.insert", json!({"text": "Hello"})).unwrap();
+    h.state_mut().run("text.exit", json!({})).unwrap();
+    h.state_mut().run("edit.deselect", json!({})).unwrap();
+    h.run_steps(3);
+    let p = screen(h.state(), x.x + x.w / 2.0, x.y + x.h / 2.0);
+    h.hover_at(p);
+    h.step();
+    click(&mut h, p);
+    h.run_steps(3);
+    h.state_mut().run("text.exit", json!({})).unwrap();
+    h.run_steps(3);
+    let st = h.state().session.active().unwrap();
+    assert_eq!(st.selection.shapes, vec![id], "the title is selected");
+    assert!(st.selection.text.is_none(), "its text is not being edited");
+    h.event(Event::Text("W".into()));
+    h.run_steps(3);
+    let st = h.state().session.active().unwrap();
+    let text = st.shape(id).and_then(|s| s.text.as_ref()).map(|t| t.text()).unwrap_or_default();
+    assert_eq!(text, "W", "typing replaced the title's text");
+}
+
 /// Double-clicking a table cell edits it with the caret drawn in that cell, where clicked.
 #[test]
 fn double_click_in_a_table_cell_shows_the_caret_there() {

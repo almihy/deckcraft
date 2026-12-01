@@ -29,6 +29,18 @@ pub(crate) mod tool;
 
 pub(crate) use rulers::doc_unit;
 
+/// Where the slide canvas's id is kept between passes (`slide_has_keyboard`).
+fn slide_canvas_key() -> egui::Id {
+    egui::Id::unique("deckcraft-slide-canvas")
+}
+
+/// Whether the slide has the keyboard: no control holds focus, or the slide canvas itself does (a click on the slide
+/// gives it focus). Typed text and the input method then go to the slide's selection.
+pub(crate) fn slide_has_keyboard(ctx: &egui::Context) -> bool {
+    !craft::ui::runtime::focus::has_any(ctx)
+        || ctx.data(|d| d.get_temp::<egui::Id>(slide_canvas_key())).is_some_and(|id| craft::ui::runtime::focus::has(ctx, id))
+}
+
 fn navigation() -> NavigationOptions {
     let mut navigation = NavigationOptions::default();
     navigation.wheel = WheelScheme::Document;
@@ -71,6 +83,7 @@ pub(crate) fn show(app: &mut SlideApp, ui: &mut Ui) {
     }
     let strips = (app.ui.ruler && !app.anim_preview_active()).then(|| rulers::rulers(app)).flatten();
     let canvas_id = ui.scope_id().with("slide_canvas");
+    ui.ctx().data_mut(|d| d.insert_temp(slide_canvas_key(), canvas_id));
     let strips_clip = ui.clip_rect().intersect(room);
     let mut canvas = Canvas::new(Word::plain("Slide canvas"))
         .id(canvas_id)
