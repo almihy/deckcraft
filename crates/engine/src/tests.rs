@@ -7899,3 +7899,31 @@ fn ctrl_turns_off_snapping_while_resizing() {
         s.execute("edit.undo", &json!({})).unwrap();
     }
 }
+
+/// Resizing snaps an edge to other things' edges, not their middles: a side passing the middle of something keeps
+/// following the pointer (moving a box still lines its middle and edges up with other middles).
+#[test]
+fn resizing_passes_the_middles_of_other_things() {
+    let mut s = session();
+    s.execute("slide.new", &json!({"layout": "blank"})).unwrap();
+    s.prefs.snap_to_grid = false;
+    s.prefs.smart_guides = true;
+    // Its middle at x = 330, its edges at 300 and 360.
+    s.execute("shape.insert", &json!({"preset": "rect", "rect": [300, 400, 60, 60]})).unwrap();
+    let id = s.execute("shape.insert", &json!({"preset": "rect", "rect": [100, 100, 100, 80]})).unwrap()["id"].as_u64().unwrap();
+    let pic = ramp_picture(&mut s, 1, [100, 220, 160, 100]).as_u64().unwrap();
+    let ev = |kind, x: f64, y: f64| PointerEvent { kind, x, y, mods: Mods::default(), tol: 4.0, pressure: None };
+    // A side, then a picture's corner, ending 2 points short of that middle.
+    for (target, from, to, w) in [(id, (200.0, 140.0), (328.0, 140.0), 228.0), (pic, (260.0, 320.0), (328.0, 362.5), 228.0)] {
+        s.execute("edit.select", &json!({"ids": [target]})).unwrap();
+        s.pointer(ev(PointerKind::Down, from.0, from.1)).unwrap();
+        for k in 1..=20 {
+            let f = f64::from(k) / 20.0;
+            s.pointer(ev(PointerKind::Drag, from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f)).unwrap();
+        }
+        assert!((box_of(&mut s, target)["w"].as_f64().unwrap() - w).abs() < 1e-9, "{target}: {}", box_of(&mut s, target));
+        assert!(s.tool.guides.is_empty(), "{target}: {:?}", s.tool.guides);
+        s.pointer(ev(PointerKind::Up, to.0, to.1)).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}

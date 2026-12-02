@@ -182,7 +182,9 @@ impl Session {
         if !enabled || !self.prefs.smart_guides {
             return (Vec2::ZERO, vec![]);
         }
-        let Some((xs, ys)) = self.snap_lines(exclude, true) else { return (Vec2::ZERO, vec![]) };
+        // A resized box (its middle not snapping) meets other things' edges, not their middles: an edge stopping at the middle of
+        // something is rarely wanted, and on a busy slide those extra lines leave the box snapped most of the way.
+        let Some((xs, ys)) = self.snap_lines(exclude, xs_on[1] || ys_on[1]) else { return (Vec2::ZERO, vec![]) };
         let mut best_x: Option<(f64, f64, Rect)> = None;
         for edge in [r.x0, r.center().x, r.x1].into_iter().zip(xs_on).filter_map(|(e, on)| on.then_some(e)) {
             for (x, b) in &xs {
@@ -285,7 +287,7 @@ impl Session {
         let ar = x.w / x.h;
         // How far the corner moves when the width changes by one point.
         let corner_per_w = (1.0 + 1.0 / (ar * ar)).sqrt();
-        let Some((xs, ys)) = self.snap_lines(exclude, true) else { return x };
+        let Some((xs, ys)) = self.snap_lines(exclude, false) else { return x };
         let edge_x = if moves_left { r.x0 } else { r.x1 };
         let edge_y = if moves_top { r.y0 } else { r.y1 };
         // (change of width, the guide's line and the box it comes from, vertical)
