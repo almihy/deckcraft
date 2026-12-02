@@ -6738,7 +6738,7 @@ fn resizing_selected_shapes_still_snaps_to_stationary_shapes() {
     let fixed_before = box_of(&mut s, fixed);
     s.execute("edit.select", &json!({"ids": [a, b]})).unwrap();
     s.prefs.smart_guides = true;
-    drag_gesture(&mut s, (200.0, 140.0), (203.0, 140.0));
+    drag_gesture(&mut s, (200.0, 140.0), (205.0, 140.0));
     assert_eq!(box_of(&mut s, a)["w"], 107.0);
     assert!((box_of(&mut s, b)["w"].as_f64().unwrap() - 85.6).abs() < 1e-9);
     assert_eq!(box_of(&mut s, fixed), fixed_before);
@@ -7819,5 +7819,83 @@ fn a_picture_snapped_while_resizing_keeps_its_shape() {
         if snapped_w {
             assert!((w - 165.0).abs() < 1e-9, "{w}");
         }
+    }
+}
+
+/// A slide with several shapes and pictures around a 160 x 100 picture at (100, 100), which is selected.
+fn busy_resize_scene() -> (Session, u64) {
+    let mut s = session();
+    s.execute("slide.new", &json!({"layout": "blank"})).unwrap();
+    s.prefs.snap_to_grid = false;
+    s.prefs.smart_guides = true;
+    for r in [[300, 60, 120, 90], [450, 150, 200, 120], [120, 300, 150, 100], [320, 260, 90, 140], [700, 320, 160, 110]] {
+        s.execute("shape.insert", &json!({"preset": "rect", "rect": r})).unwrap();
+    }
+    ramp_picture(&mut s, 3, [600, 40, 180, 100]);
+    ramp_picture(&mut s, 3, [60, 420, 140, 90]);
+    let pic = ramp_picture(&mut s, 1, [100, 100, 160, 100]).as_u64().unwrap();
+    s.execute("edit.select", &json!({"ids": [pic]})).unwrap();
+    (s, pic)
+}
+
+/// The 160 x 100 picture at (100, 100) dragged by its bottom-right corner by `(dx, dy)`, unsnapped: the larger change wins.
+fn unsnapped_corner(dx: f64, dy: f64) -> (f64, f64) {
+    let (w, h) = (160.0 + dx, 100.0 + dy);
+    let (w, h) = if w / 1.6 > h { (w, w / 1.6) } else { (h * 1.6, h) };
+    (100.0 + w, 100.0 + h)
+}
+
+/// Dragging a picture's corner slowly outward across a busy slide, as a hand does (many small moves), at several zooms:
+/// a smart guide pulls the corner only a few screen pixels (the pointer's tolerance), never by its width's share of a
+/// line the top or bottom met, and the picture never shrinks while the pointer only moves outward.
+#[test]
+fn a_picture_resized_slowly_on_a_busy_slide_snaps_only_when_close() {
+    for zoom in [0.6f64, 1.0, 2.0] {
+        let (mut s, pic) = busy_resize_scene();
+        let tol = 4.0 / zoom;
+        let ev = |kind, x: f64, y: f64| PointerEvent { kind, x, y, mods: Mods::default(), tol, pressure: None };
+        s.pointer(ev(PointerKind::Down, 260.0, 200.0)).unwrap();
+        let mut last_w = 0.0;
+        let mut snapped = 0;
+        for i in 1..=240 {
+            let t = f64::from(i);
+            let (dx, dy) = (t, t * 0.55 + (t / 7.0).sin() * 3.0);
+            s.pointer(ev(PointerKind::Drag, 260.0 + dx, 200.0 + dy)).unwrap();
+            let b = box_of(&mut s, pic);
+            let (x, y, w, h) = (b["x"].as_f64().unwrap(), b["y"].as_f64().unwrap(), b["w"].as_f64().unwrap(), b["h"].as_f64().unwrap());
+            assert!((w / h - 1.6).abs() < 1e-9, "zoom {zoom} step {i}: {w} x {h}");
+            let free = unsnapped_corner(dx, dy);
+            let pull = ((x + w - free.0).powi(2) + (y + h - free.1).powi(2)).sqrt() * zoom;
+            assert!(pull <= 4.0 + 1e-6, "zoom {zoom} step {i}: the corner was pulled {pull:.1} screen px");
+            assert!(w >= last_w - 1e-9, "zoom {zoom} step {i}: the width went back from {last_w} to {w}");
+            last_w = w;
+            snapped += usize::from(!s.tool.guides.is_empty());
+        }
+        s.pointer(ev(PointerKind::Up, 500.0, 332.0)).unwrap();
+        assert!(snapped > 0, "zoom {zoom}: the guides still snap");
+    }
+}
+
+/// Ctrl held while resizing turns snapping off, as it does while moving.
+#[test]
+fn ctrl_turns_off_snapping_while_resizing() {
+    let mut s = session();
+    s.execute("slide.new", &json!({"layout": "blank"})).unwrap();
+    s.prefs.snap_to_grid = false;
+    s.prefs.smart_guides = true;
+    s.execute("shape.insert", &json!({"preset": "rect", "rect": [500, 300, 60, 60]})).unwrap();
+    let id = s.execute("shape.insert", &json!({"preset": "rect", "rect": [100, 100, 100, 80]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("edit.select", &json!({"ids": [id]})).unwrap();
+    // The right edge dragged to x = 499, a point from the other box's left edge.
+    for (cmd, w) in [(false, 400.0), (true, 399.0)] {
+        let ev = |kind, x: f64| PointerEvent { kind, x, y: 140.0, mods: Mods { cmd, ..Mods::default() }, tol: 4.0, pressure: None };
+        s.pointer(ev(PointerKind::Down, 200.0)).unwrap();
+        for x in [300.0, 450.0, 499.0] {
+            s.pointer(ev(PointerKind::Drag, x)).unwrap();
+        }
+        assert_eq!(box_of(&mut s, id)["w"].as_f64().unwrap(), w, "ctrl {cmd}");
+        assert_eq!(s.tool.guides.is_empty(), cmd, "ctrl {cmd}");
+        s.pointer(ev(PointerKind::Up, 499.0)).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
     }
 }

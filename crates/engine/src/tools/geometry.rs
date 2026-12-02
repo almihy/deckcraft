@@ -134,14 +134,12 @@ impl Session {
         self.snap_edges(r, exclude, tol, enabled, [true; 3], [true; 3])
     }
 
-    /// `snap_rect` looking only at some of `r`'s edges: `xs_on` is left, centre, right and `ys_on`
-    /// top, centre, bottom. Resizing passes just the edges being dragged, so a fixed edge that
-    /// already sits on a line (distance 0) doesn't win and leave the dragged edge unsnapped.
-    fn snap_edges(&self, r: Rect, exclude: &[ShapeId], tol: f64, enabled: bool, xs_on: [bool; 3], ys_on: [bool; 3]) -> (Vec2, Vec<Guide>) {
-        let Some(st) = self.active() else { return (Vec2::ZERO, vec![]) };
-        if !enabled || !self.prefs.smart_guides {
-            return (Vec2::ZERO, vec![]);
-        }
+    /// The lines smart guides snap to: the slide's edges and middle, the shown guides, and the edges and middles of the
+    /// other shapes (not `exclude`; their middles only with `middles`). Vertical lines (x) and horizontal ones (y), each
+    /// with the box it comes from.
+    #[allow(clippy::type_complexity)]
+    fn snap_lines(&self, exclude: &[ShapeId], middles: bool) -> Option<(Vec<(f64, Rect)>, Vec<(f64, Rect)>)> {
+        let st = self.active()?;
         let size = st.doc.slide_size;
         let mut xs: Vec<(f64, Rect)> = vec![
             (0.0, Rect::new(0.0, 0.0, 0.0, size.height)),
@@ -167,13 +165,24 @@ impl Session {
                 continue;
             }
             let b = xfrm_of(&st.doc, &st.selection, sh).bounds();
-            for x in [b.x0, b.center().x, b.x1] {
+            for x in [b.x0, b.center().x, b.x1].into_iter().enumerate().filter_map(|(i, x)| (middles || i != 1).then_some(x)) {
                 xs.push((x, b));
             }
-            for y in [b.y0, b.center().y, b.y1] {
+            for y in [b.y0, b.center().y, b.y1].into_iter().enumerate().filter_map(|(i, y)| (middles || i != 1).then_some(y)) {
                 ys.push((y, b));
             }
         }
+        Some((xs, ys))
+    }
+
+    /// `snap_rect` looking only at some of `r`'s edges: `xs_on` is left, centre, right and `ys_on`
+    /// top, centre, bottom. Resizing passes just the edges being dragged, so a fixed edge that
+    /// already sits on a line (distance 0) doesn't win and leave the dragged edge unsnapped.
+    fn snap_edges(&self, r: Rect, exclude: &[ShapeId], tol: f64, enabled: bool, xs_on: [bool; 3], ys_on: [bool; 3]) -> (Vec2, Vec<Guide>) {
+        if !enabled || !self.prefs.smart_guides {
+            return (Vec2::ZERO, vec![]);
+        }
+        let Some((xs, ys)) = self.snap_lines(exclude, true) else { return (Vec2::ZERO, vec![]) };
         let mut best_x: Option<(f64, f64, Rect)> = None;
         for edge in [r.x0, r.center().x, r.x1].into_iter().zip(xs_on).filter_map(|(e, on)| on.then_some(e)) {
             for (x, b) in &xs {
@@ -225,9 +234,11 @@ impl Session {
         (off, guides)
     }
 
-    /// Snap the edges that resize handle `handle` drags in the resized box `x` to the smart guides.
-    pub(super) fn snap_resize(&mut self, x: Xfrm, handle: u8, exclude: &[ShapeId], tol: f64, keep_aspect: bool) -> Xfrm {
-        if x.rot != 0.0 {
+    /// Snap the edges that resize handle `handle` drags in the resized box `x` to the smart guides. `tol` is the pointer
+    /// tolerance in slide points (a few screen pixels at the current zoom): an edge snaps only when the corner or side
+    /// being dragged moves no more than that, as in PowerPoint. `enabled` false (Ctrl held) turns snapping off.
+    pub(super) fn snap_resize(&mut self, x: Xfrm, handle: u8, exclude: &[ShapeId], tol: f64, keep_aspect: bool, enabled: bool) -> Xfrm {
+        if x.rot != 0.0 || !enabled || !self.prefs.smart_guides {
             self.tool.guides.clear();
             return x;
         }
@@ -239,26 +250,11 @@ impl Session {
         let (top, bottom) = (matches!(handle, 0..=2), matches!(handle, 4..=6));
         let (moves_left, moves_right) = if x.flip_h { (right, left) } else { (left, right) };
         let (moves_top, moves_bottom) = if x.flip_v { (bottom, top) } else { (top, bottom) };
-        let (mut off, mut guides) = self.snap_edges(r, exclude, tol * 1.5, true, [moves_left, false, moves_right], [moves_top, false, moves_bottom]);
-        // A box keeping its shape (a picture, or Shift held) dragged by a corner snaps one edge, the nearer, and the other side
-        // follows the shape: snapping each edge alone would change the shape a little at every line it passes.
         let corner = matches!(handle, 0 | 2 | 4 | 6);
-        let aspect = keep_aspect && corner && x.w > 1e-9 && x.h > 1e-9;
-        if aspect && (off.x != 0.0 || off.y != 0.0) {
-            let by_x = off.x != 0.0 && (off.y == 0.0 || off.x.abs() <= off.y.abs());
-            let ar = x.w / x.h;
-            if by_x {
-                let dw = if moves_left { -off.x } else { off.x };
-                let dh = dw / ar;
-                off = Vec2::new(off.x, if moves_top { -dh } else { dh });
-                guides.retain(|g| g.vertical);
-            } else {
-                let dh = if moves_top { -off.y } else { off.y };
-                let dw = dh * ar;
-                off = Vec2::new(if moves_left { -dw } else { dw }, off.y);
-                guides.retain(|g| !g.vertical);
-            }
+        if keep_aspect && corner && x.w > 1e-9 && x.h > 1e-9 {
+            return self.snap_resize_keeping_shape(x, exclude, tol, (moves_left, moves_top));
         }
+        let (off, guides) = self.snap_edges(r, exclude, tol, true, [moves_left, false, moves_right], [moves_top, false, moves_bottom]);
         let mut nx = x;
         if moves_left {
             nx.x += off.x;
@@ -275,6 +271,56 @@ impl Session {
         nx.w = nx.w.max(0.0);
         nx.h = nx.h.max(0.0);
         self.tool.guides = guides;
+        nx
+    }
+
+    /// Snap a box keeping its shape (a picture, or Shift held) dragged by a corner: its width and height change together,
+    /// so each line either moving edge could meet is a size the box could take. The nearest such size wins, and only when
+    /// the dragged corner moves no more than `tol` to reach it. Comparing sizes, not each edge's own distance, means the
+    /// box never jumps back and forth between a line for its side and one for its top while the pointer moves one way.
+    /// `moving` says whether the left and top edges move (else the right and bottom).
+    fn snap_resize_keeping_shape(&mut self, x: Xfrm, exclude: &[ShapeId], tol: f64, moving: (bool, bool)) -> Xfrm {
+        let (moves_left, moves_top) = moving;
+        let r = x.rect();
+        let ar = x.w / x.h;
+        // How far the corner moves when the width changes by one point.
+        let corner_per_w = (1.0 + 1.0 / (ar * ar)).sqrt();
+        let Some((xs, ys)) = self.snap_lines(exclude, true) else { return x };
+        let edge_x = if moves_left { r.x0 } else { r.x1 };
+        let edge_y = if moves_top { r.y0 } else { r.y1 };
+        // (change of width, the guide's line and the box it comes from, vertical)
+        let mut best: Option<(f64, f64, Rect, bool)> = None;
+        let mut consider = |dw: f64, at: f64, b: Rect, vertical: bool| {
+            if dw.abs() * corner_per_w <= tol && x.w + dw > 1e-6 && best.is_none_or(|(bw, ..)| dw.abs() < bw.abs()) {
+                best = Some((dw, at, b, vertical));
+            }
+        };
+        for (at, b) in &xs {
+            let d = at - edge_x;
+            consider(if moves_left { -d } else { d }, *at, *b, true);
+        }
+        for (at, b) in &ys {
+            let d = at - edge_y;
+            consider((if moves_top { -d } else { d }) * ar, *at, *b, false);
+        }
+        let Some((dw, at, b, vertical)) = best else {
+            self.tool.guides.clear();
+            return x;
+        };
+        let dh = dw / ar;
+        let mut nx = x;
+        nx.w += dw;
+        nx.h += dh;
+        if moves_left {
+            nx.x -= dw;
+        }
+        if moves_top {
+            nx.y -= dh;
+        }
+        let rr = nx.rect();
+        let guide =
+            if vertical { Guide { vertical, pos: at, from: b.y0.min(rr.y0), to: b.y1.max(rr.y1) } } else { Guide { vertical, pos: at, from: b.x0.min(rr.x0), to: b.x1.max(rr.x1) } };
+        self.tool.guides = vec![guide];
         nx
     }
 
