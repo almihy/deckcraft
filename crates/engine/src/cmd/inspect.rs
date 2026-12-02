@@ -90,6 +90,9 @@ pub fn shape_summary(ctx: Option<&Ctx>, sh: &Shape, depth: usize) -> Value {
         if sh.hidden {
             o.insert("hidden".into(), json!(true));
         }
+        if sh.locked {
+            o.insert("locked".into(), json!(true));
+        }
         if !sh.descr.is_empty() {
             o.insert("altText".into(), json!(sh.descr));
         }
