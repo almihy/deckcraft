@@ -104,7 +104,7 @@ pub fn presenter_body(ui: &mut egui::Ui, _cx: &mut BodyCx<'_>, model: &Presenter
                         .role(TypeRole::Heading)
                         .shade(if model.paused { Shade::Muted } else { Shade::Normal })
                         .show(ui);
-                    let clock = cx.env.dates().format(DateTime::from_system(std::time::SystemTime::now(), TimeZone::Local), DateStyle::TIME);
+                    let clock = cx.env.dates().format(DateTime::from_system(wall_clock(), TimeZone::Local), DateStyle::TIME);
                     Text::new(clock).shade(Shade::Muted).show(ui);
                     let template = cx.env.resolve(&Word::plain("Slide {n} of {N}").into());
                     let position = WordTemplate::new(template.as_str())
@@ -237,4 +237,11 @@ fn pictures_and_notes(ui: &mut egui::Ui, model: &PresenterModel<'_>, aspect: f32
             });
         });
     });
+}
+
+/// The time now as a `std` time: `std::time::SystemTime::now` panics in a browser, so it is read from `web_time` (the
+/// browser's clock there) and carried over as a span from the epoch, which `std` can hold everywhere.
+fn wall_clock() -> std::time::SystemTime {
+    let since = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap_or_default();
+    std::time::UNIX_EPOCH + since
 }
