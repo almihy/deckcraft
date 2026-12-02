@@ -7797,3 +7797,27 @@ fn a_batch_changes_pictures_on_two_slides_and_one_undo_puts_both_back() {
     assert_eq!((tags(&s, 0, a).len(), tags(&s, 1, b).len()), (0, 0), "one Undo puts both slides back");
     assert_eq!((media(&s, 0, a), media(&s, 1, b)), was);
 }
+
+/// A picture resized by its corner near another shape's edge snaps that edge and keeps its shape exactly: the other side
+/// follows the picture's proportions, never a second line of its own.
+#[test]
+fn a_picture_snapped_while_resizing_keeps_its_shape() {
+    for (to, snapped_w) in [((263.0, 200.0), true), ((296.0, 222.0), false)] {
+        let mut s = session();
+        s.execute("slide.new", &json!({"layout": "blank"})).unwrap();
+        s.prefs.snap_to_grid = false;
+        // An edge at x = 265 and one at y = 225, each within reach of the corner's drag.
+        s.execute("shape.insert", &json!({"preset": "rect", "rect": [265, 400, 60, 60]})).unwrap();
+        s.execute("shape.insert", &json!({"preset": "rect", "rect": [500, 225, 60, 60]})).unwrap();
+        let picture = ramp_picture(&mut s, 1, [100, 100, 160, 100]).as_u64().unwrap();
+        s.execute("edit.select", &json!({"ids": [picture]})).unwrap();
+        s.prefs.smart_guides = true;
+        drag_gesture(&mut s, (260.0, 200.0), to);
+        let b = box_of(&mut s, picture);
+        let (w, h) = (b["w"].as_f64().unwrap(), b["h"].as_f64().unwrap());
+        assert!((w / h - 1.6).abs() < 1e-9, "{to:?}: {w} x {h}");
+        if snapped_w {
+            assert!((w - 165.0).abs() < 1e-9, "{w}");
+        }
+    }
+}

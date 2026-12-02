@@ -30,7 +30,7 @@ impl Session {
             Drag::Resize { id, orig, ids, handle, origs, start } => {
                 let keep_aspect = mods.shift || self.is_picture(id);
                 let nx = resize_box(&orig, handle, p - start, keep_aspect, mods.alt);
-                let nx = self.snap_resize(nx, handle, &ids, tol);
+                let nx = self.snap_resize(nx, handle, &ids, tol, keep_aspect);
                 let sx = if orig.w > 1e-9 { (nx.w / orig.w) * if nx.flip_h != orig.flip_h { -1.0 } else { 1.0 } - 1.0 } else { 0.0 };
                 let sy = if orig.h > 1e-9 { (nx.h / orig.h) * if nx.flip_v != orig.flip_v { -1.0 } else { 1.0 } - 1.0 } else { 0.0 };
                 let div = if mods.alt { 2.0 } else { 1.0 };

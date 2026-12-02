@@ -226,7 +226,7 @@ impl Session {
     }
 
     /// Snap the edges that resize handle `handle` drags in the resized box `x` to the smart guides.
-    pub(super) fn snap_resize(&mut self, x: Xfrm, handle: u8, exclude: &[ShapeId], tol: f64) -> Xfrm {
+    pub(super) fn snap_resize(&mut self, x: Xfrm, handle: u8, exclude: &[ShapeId], tol: f64, keep_aspect: bool) -> Xfrm {
         if x.rot != 0.0 {
             self.tool.guides.clear();
             return x;
@@ -239,7 +239,26 @@ impl Session {
         let (top, bottom) = (matches!(handle, 0..=2), matches!(handle, 4..=6));
         let (moves_left, moves_right) = if x.flip_h { (right, left) } else { (left, right) };
         let (moves_top, moves_bottom) = if x.flip_v { (bottom, top) } else { (top, bottom) };
-        let (off, guides) = self.snap_edges(r, exclude, tol * 1.5, true, [moves_left, false, moves_right], [moves_top, false, moves_bottom]);
+        let (mut off, mut guides) = self.snap_edges(r, exclude, tol * 1.5, true, [moves_left, false, moves_right], [moves_top, false, moves_bottom]);
+        // A box keeping its shape (a picture, or Shift held) dragged by a corner snaps one edge, the nearer, and the other side
+        // follows the shape: snapping each edge alone would change the shape a little at every line it passes.
+        let corner = matches!(handle, 0 | 2 | 4 | 6);
+        let aspect = keep_aspect && corner && x.w > 1e-9 && x.h > 1e-9;
+        if aspect && (off.x != 0.0 || off.y != 0.0) {
+            let by_x = off.x != 0.0 && (off.y == 0.0 || off.x.abs() <= off.y.abs());
+            let ar = x.w / x.h;
+            if by_x {
+                let dw = if moves_left { -off.x } else { off.x };
+                let dh = dw / ar;
+                off = Vec2::new(off.x, if moves_top { -dh } else { dh });
+                guides.retain(|g| g.vertical);
+            } else {
+                let dh = if moves_top { -off.y } else { off.y };
+                let dw = dh * ar;
+                off = Vec2::new(if moves_left { -dw } else { dw }, off.y);
+                guides.retain(|g| !g.vertical);
+            }
+        }
         let mut nx = x;
         if moves_left {
             nx.x += off.x;
