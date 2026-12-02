@@ -691,3 +691,44 @@ fn a_deck_with_no_slides_shows_each_pane_once() {
         .collect();
     assert!(clashes.is_empty(), "egui reported id clashes: {clashes:?}");
 }
+
+/// A picture's corner dragged with the mouse in many small moves, slowly and then quickly, stays under the pointer: the
+/// press lands on the corner handle (not a move or rotation), the picture keeps its proportions, and a guide never pulls the
+/// corner more than a few screen pixels.
+#[test]
+fn a_picture_corner_follows_the_mouse() {
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    for steps in [80, 6] {
+        let mut h = harness();
+        h.state_mut().run("slide.new", json!({"layout": "blank"})).unwrap();
+        h.state_mut().session.prefs.snap_to_grid = false;
+        h.state_mut().session.prefs.smart_guides = true;
+        let id = h.state_mut().run("insert.picture", json!({"data": PNG, "name": "p.png", "rect": [100, 100, 160, 100]})).unwrap()["id"].as_u64().unwrap();
+        h.state_mut().run("edit.select", json!({"ids": [id]})).unwrap();
+        h.run_steps(3);
+        let scale = h.state().canvas_scale() as f64;
+        let p = screen(h.state(), 260.0, 200.0);
+        let q = screen(h.state(), 420.0, 300.0);
+        h.hover_at(p);
+        h.step();
+        h.drag_at(p);
+        h.step();
+        for k in 1..=steps {
+            let at = p + (q - p) * k as f32 / steps as f32;
+            h.hover_at(at);
+            h.step();
+            let st = h.state().session.active().unwrap();
+            let sh = st.shape(deckcraft_model::ShapeId(id as u32)).unwrap();
+            let x = deckcraft_engine::cmd::xfrm_of(&st.doc, &st.selection, sh);
+            assert!((x.w / x.h - 1.6).abs() < 1e-6, "{steps} steps, move {k}: {x:?}");
+            let pointer = slide_point(&h, at);
+            let gap = ((x.x + x.w - pointer.x as f64).powi(2) + (x.y + x.h - pointer.y as f64).powi(2)).sqrt() * scale;
+            assert!(gap <= 4.5, "{steps} steps, move {k}: the corner is {gap:.1} screen px from the pointer ({x:?})");
+        }
+        h.drop_at(q);
+        h.run_steps(2);
+        let st = h.state().session.active().unwrap();
+        let x = deckcraft_engine::cmd::xfrm_of(&st.doc, &st.selection, st.shape(deckcraft_model::ShapeId(id as u32)).unwrap());
+        assert!((x.x - 100.0).abs() < 1e-6 && (x.y - 100.0).abs() < 1e-6 && (x.w - 320.0).abs() < 0.5, "{steps}: {x:?}");
+    }
+}
