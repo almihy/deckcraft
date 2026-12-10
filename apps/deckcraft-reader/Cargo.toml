@@ -1,0 +1,17 @@
+[package]
+name = "deckcraft-reader"
+description = "DeckCraft's reader for the browser: a .pptx drawn as a PDF, no window"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+deckcraft-pptx = { workspace = true }
+deckcraft-pdf = { workspace = true }
+deckcraft-fonts = { workspace = true }
+deckcraft-model = { workspace = true }
+wasm-bindgen = "0.2"
