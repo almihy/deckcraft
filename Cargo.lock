@@ -2690,6 +2690,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "deckcraft-reader"
+version = "0.20.0"
+dependencies = [
+ "deckcraft-fonts",
+ "deckcraft-model",
+ "deckcraft-pdf",
+ "deckcraft-pptx",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "deckcraft-render"
 version = "0.20.0"
 dependencies = [
