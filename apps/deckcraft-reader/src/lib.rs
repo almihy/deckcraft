@@ -65,9 +65,11 @@ impl Deck {
         self.deck.slides.len()
     }
 
-    /// Its slides as a PDF (hidden slides left out, as a slide show does), with their text selectable.
-    pub fn pdf(&self) -> Result<Vec<u8>, JsError> {
-        deckcraft_pdf::export(&self.deck, &Default::default()).map_err(|e| JsError::new(&e.to_string()))
+    /// Its slides as a PDF (hidden slides left out, as a slide show does), each slide's artwork drawn at `dpi` dots to the
+    /// inch under its text, which stays selectable.
+    pub fn pdf(&self, dpi: f64) -> Result<Vec<u8>, JsError> {
+        let opts = deckcraft_pdf::PdfOptions { dpi, ..Default::default() };
+        deckcraft_pdf::export(&self.deck, &opts).map_err(|e| JsError::new(&e.to_string()))
     }
 }
 
